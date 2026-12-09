@@ -108,7 +108,11 @@ def _run_task(task_id: str, body: dict) -> None:
             unknown=[s for s in str(body.get("unknown", "会计术语,财报结构")).split(",")
                      if s.strip()],
         )
-        pipeline = FinanceStoryPipeline(index, DirectRunner(model), profile)
+        from .websearch import TavilySearcher
+
+        pipeline = FinanceStoryPipeline(
+            index, DirectRunner(model), profile,
+            searcher=TavilySearcher.from_env())
         result = pipeline.run(question, on_event=lambda e: _emit(task, e))
         task["status"] = "done"
         _emit(task, {"type": "task_done",

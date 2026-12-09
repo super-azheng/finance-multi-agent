@@ -30,16 +30,27 @@ class RoleRunner(Protocol):
 
 
 class DirectRunner:
+    """累计 token 用量：total_usage 为全任务累计，模型不返回 usage 时为零。"""
+
     def __init__(self, model: ChatModel) -> None:
         self.model = model
+        self.total_usage = {"input_tokens": 0, "output_tokens": 0,
+                            "total_tokens": 0, "calls": 0}
 
     def run(self, role: Role, task: str, on_token=None) -> str:
+        if hasattr(self.model, "last_usage"):
+            self.model.last_usage = None
         stream = getattr(self.model, "chat_stream", None)
         if on_token is not None and stream is not None:
-            return stream(role.system_prompt, task, on_token)
-        text = self.model.chat(role.system_prompt, task)
-        if on_token is not None and text:
-            on_token(text)
+            text = stream(role.system_prompt, task, on_token)
+        else:
+            text = self.model.chat(role.system_prompt, task)
+            if on_token is not None and text:
+                on_token(text)
+        usage = getattr(self.model, "last_usage", None) or {}
+        for k in ("input_tokens", "output_tokens", "total_tokens"):
+            self.total_usage[k] += int(usage.get(k) or 0)
+        self.total_usage["calls"] += 1
         return text
 
 

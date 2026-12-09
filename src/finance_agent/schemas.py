@@ -73,9 +73,12 @@ class VerificationResult(BaseModel):
 class UserProfile(BaseModel):
     """用户知识画像：注入非专业 Agent 的 prompt，让提问贴合真实用户。"""
 
-    persona: str = "懂一点股票、没学过会计的散户投资者"
+    persona: str = (
+        "刚接受完九年义务教育、成绩不太好的高一学生，"
+        "很多概念不熟，脑子一根筋，智力背景差、智力也一般"
+    )
     known: list[str] = []
-    unknown: list[str] = ["会计术语", "财报结构"]
+    unknown: list[str] = ["会计术语", "财报结构", "百分比背后的基数", "利润和现金的区别"]
 
 
 class PipelineResult(BaseModel):
@@ -85,6 +88,7 @@ class PipelineResult(BaseModel):
     story: Story
     verification: VerificationResult
     rewrite_count: int = 0
+    usage: dict = {}  # 每阶段 token + total，见 pipeline
 
 
 def extract_json(text: str) -> dict:

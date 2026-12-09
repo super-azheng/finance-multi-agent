@@ -21,7 +21,8 @@ import json
 from pathlib import Path
 
 from .index import PageIndex
-from .roles import lay_questions, professional_answers, professional_brief, tell_story
+from .roles import (analyst_search_queries, lay_questions,
+                    professional_answers, professional_brief, tell_story)
 from .runner import RoleRunner
 from .schemas import PipelineResult, UserProfile
 from .verify import verify_story
@@ -36,6 +37,7 @@ class FinanceStoryPipeline:
         top_k: int = 8,
         max_qa_rounds: int = 2,
         max_rewrites: int = 2,
+        searcher=None,
     ) -> None:
         self.index = index
         self.runner = runner
@@ -43,6 +45,7 @@ class FinanceStoryPipeline:
         self.top_k = top_k
         self.max_qa_rounds = max_qa_rounds
         self.max_rewrites = max_rewrites
+        self.searcher = searcher
 
     def run(self, question: str, artifacts_dir: str | Path | None = None,
             on_event=None) -> PipelineResult:
@@ -53,6 +56,23 @@ class FinanceStoryPipeline:
         def token_cb(stage: str, **kw):
             return lambda delta: emit("token", stage, delta=delta, **kw)
 
+        usage_by_stage: dict[str, dict] = {}
+
+        def usage_snapshot() -> dict:
+            return dict(getattr(self.runner, "total_usage", {}) or {})
+
+        def stage_usage(stage: str, before: dict) -> dict:
+            after = usage_snapshot()
+            delta = {k: int(after.get(k, 0)) - int(before.get(k, 0))
+                     for k in ("input_tokens", "output_tokens",
+                               "total_tokens", "calls")}
+            agg = usage_by_stage.setdefault(
+                stage, {"input_tokens": 0, "output_tokens": 0,
+                        "total_tokens": 0, "calls": 0})
+            for k, v in delta.items():
+                agg[k] += v
+            return delta
+
         emit("stage_start", "retrieve")
         chunks = self.index.retrieve(question, top_k=self.top_k)
         emit("stage_done", "retrieve", output={
@@ -61,35 +81,57 @@ class FinanceStoryPipeline:
                         "preview": c.text[:160]} for c in chunks]})
 
         emit("stage_start", "brief")
+        before = usage_snapshot()
+        web_results = []
+        if self.searcher is not None:
+            queries = analyst_search_queries(self.runner, question, chunks)
+            for q in queries:
+                try:
+                    results = self.searcher.search(q)
+                except Exception as exc:  # 搜索失败不阻断流水线
+                    emit("search", "brief", query=q, error=str(exc), results=[])
+                    continue
+                web_results += results
+                emit("search", "brief", query=q, results=[
+                    {"title": r.get("title", ""), "url": r.get("url", "")}
+                    for r in results])
         brief = professional_brief(self.runner, question, chunks,
-                                   on_token=token_cb("brief"))
-        emit("stage_done", "brief", output=brief.model_dump())
+                                   on_token=token_cb("brief"),
+                                   web_results=web_results or None)
+        emit("stage_done", "brief", output=brief.model_dump(),
+             usage=stage_usage("brief", before))
 
         qa_rounds = []
         answered_so_far = []
         for round_no in range(1, self.max_qa_rounds + 1):
             emit("stage_start", "lay_questions", round=round_no)
+            before = usage_snapshot()
             questions = lay_questions(self.runner, self.profile, brief,
                                       answered_so_far,
                                       on_token=token_cb("lay_questions", round=round_no))
             emit("stage_done", "lay_questions", round=round_no,
-                 output={"questions": [q.model_dump(mode="json") for q in questions]})
+                 output={"questions": [q.model_dump(mode="json") for q in questions]},
+                 usage=stage_usage("lay_questions", before))
             if not questions:
                 break
             emit("stage_start", "answers", round=round_no)
+            before = usage_snapshot()
             answered = professional_answers(self.runner, questions, brief, chunks,
                                             on_token=token_cb("answers", round=round_no))
             emit("stage_done", "answers", round=round_no,
-                 output={"answers": [a.model_dump(mode="json") for a in answered]})
+                 output={"answers": [a.model_dump(mode="json") for a in answered]},
+                 usage=stage_usage("answers", before))
             qa_rounds.append(answered)
             answered_so_far += answered
 
         attempt = 1
         emit("stage_start", "story", attempt=attempt)
+        before = usage_snapshot()
         story = tell_story(self.runner, question, brief, answered_so_far,
                            on_token=token_cb("story", attempt=attempt))
         emit("stage_done", "story", attempt=attempt,
-             output={"markdown": story.markdown})
+             output={"markdown": story.markdown},
+             usage=stage_usage("story", before))
         emit("stage_start", "verify", attempt=attempt)
         verification = verify_story(story, brief, chunks)
         emit("stage_done", "verify", attempt=attempt,
@@ -100,21 +142,26 @@ class FinanceStoryPipeline:
             attempt += 1
             emit("stage_start", "story", attempt=attempt,
                  feedback="；".join(verification.mismatches))
+            before = usage_snapshot()
             story = tell_story(
                 self.runner, question, brief, answered_so_far,
                 feedback="；".join(verification.mismatches),
                 on_token=token_cb("story", attempt=attempt),
             )
             emit("stage_done", "story", attempt=attempt,
-                 output={"markdown": story.markdown})
+                 output={"markdown": story.markdown},
+                 usage=stage_usage("story", before))
             emit("stage_start", "verify", attempt=attempt)
             verification = verify_story(story, brief, chunks)
             emit("stage_done", "verify", attempt=attempt,
                  output=verification.model_dump())
 
+        total = usage_snapshot() or {"input_tokens": 0, "output_tokens": 0,
+                                      "total_tokens": 0, "calls": 0}
         result = PipelineResult(
             question=question, brief=brief, qa_rounds=qa_rounds,
             story=story, verification=verification, rewrite_count=rewrites,
+            usage={**usage_by_stage, "total": total},
         )
         if artifacts_dir:
             path = Path(artifacts_dir)
