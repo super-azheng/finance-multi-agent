@@ -52,3 +52,42 @@ class OpenAICompatibleModel:
         )
         resp.raise_for_status()
         return resp.json()["choices"][0]["message"]["content"]
+
+
+    def chat_stream(self, system: str, user: str, on_token=None) -> str:
+        """流式调用：逐 delta 回调 on_token，返回完整文本。"""
+        import httpx
+        import json as _json
+
+        parts: list[str] = []
+        with httpx.stream(
+            "POST",
+            f"{self.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {self.api_key}"},
+            json={
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "temperature": 0,
+                "stream": True,
+            },
+            timeout=self.timeout,
+        ) as resp:
+            resp.raise_for_status()
+            for line in resp.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    delta = _json.loads(data)["choices"][0]["delta"].get("content") or ""
+                except Exception:
+                    continue
+                if delta:
+                    parts.append(delta)
+                    if on_token:
+                        on_token(delta)
+        return "".join(parts)

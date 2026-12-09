@@ -1,0 +1,6 @@
+FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple pypdf pydantic httpx
+COPY src/ src/
+ENV PYTHONPATH=/app/src FINANCE_DATA_DIR=/app/data FINANCE_PORT=8770
+CMD ["python", "-m", "finance_agent.server"]

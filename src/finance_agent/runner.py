@@ -26,22 +26,28 @@ class Role:
 
 
 class RoleRunner(Protocol):
-    def run(self, role: Role, task: str) -> str: ...
+    def run(self, role: Role, task: str, on_token=None) -> str: ...
 
 
 class DirectRunner:
     def __init__(self, model: ChatModel) -> None:
         self.model = model
 
-    def run(self, role: Role, task: str) -> str:
-        return self.model.chat(role.system_prompt, task)
+    def run(self, role: Role, task: str, on_token=None) -> str:
+        stream = getattr(self.model, "chat_stream", None)
+        if on_token is not None and stream is not None:
+            return stream(role.system_prompt, task, on_token)
+        text = self.model.chat(role.system_prompt, task)
+        if on_token is not None and text:
+            on_token(text)
+        return text
 
 
 class CrewAIRunner:
     def __init__(self, model: ChatModel) -> None:
         self.model = model
 
-    def run(self, role: Role, task: str) -> str:
+    def run(self, role: Role, task: str, on_token=None) -> str:
         os.environ.setdefault("CREWAI_TELEMETRY_OPT_OUT", "true")
         from crewai import Agent, Crew, Process, Task
         from crewai.llms.base_llm import BaseLLM

@@ -39,8 +39,12 @@ def _evidence_numbers(brief: ProfessionalBrief, chunks: list[RetrievedChunk]) ->
         nums += extract_numbers(point.claim)
     for chunk in chunks:
         nums += extract_numbers(chunk.text)
-    # 百分比双写法
-    return nums + [n / 100 for n in nums] + [n * 100 for n in nums]
+    # 百分比双写法 + 金额人性化换算（万元/亿元/万亿元，两位小数在 1% 容差内）
+    scaled: list[float] = []
+    for n in nums:
+        scaled += [n / 100, n * 100, n / 1e4, n / 1e8, n / 1e12,
+                   abs(n), abs(n) / 1e4, abs(n) / 1e8, abs(n) / 1e12]
+    return nums + scaled
 
 
 def _close(a: float, b: float) -> bool:

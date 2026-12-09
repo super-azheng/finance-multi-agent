@@ -37,8 +37,11 @@ STORYTELLER = Role(
     goal="把财报要点和问答编织成非专业读者能读下去的故事",
     backstory="财经专栏作者，擅长把复杂财报讲成人话，但从不改数字",
     system_prompt=(
-        "你是一名财经专栏作者。把材料写成中文故事，数字和引用原样保留，"
-        "绝不改动或新增数字。被提问到的点展开讲，没被问到的一笔带过。"
+        "你是一名财经专栏作者。把材料写成中文故事，引用原样保留，"
+        "绝不新增数字。金额数字必须人性化：>=1亿元写成 X.XX亿元，"
+        ">=1万元写成 X.XX万元（四舍五入保留两位小数），不要写全精度"
+        "原始金额如 379,371,427.41元；百分比和比率原样保留。"
+        "被提问到的点展开讲，没被问到的一笔带过。"
     ),
 )
 
@@ -68,7 +71,7 @@ def _excerpts(chunks: list[RetrievedChunk]) -> str:
 
 
 def professional_brief(
-    runner: RoleRunner, question: str, chunks: list[RetrievedChunk]
+    runner: RoleRunner, question: str, chunks: list[RetrievedChunk], on_token=None
 ) -> ProfessionalBrief:
     task = f"""证据片段：
 {_excerpts(chunks)}
@@ -82,7 +85,7 @@ def professional_brief(
                "value": "关键数字原文，如 $23.6 billion",
                "citation": {{"doc_name": "证据标题里的 DOC_NAME", "page_num": 页码}}}}]}}
 要求：覆盖关键数字、同比变化、管理层说法、风险；每条要点必须有 citation。"""
-    return ProfessionalBrief.model_validate(extract_json(runner.run(PROFESSIONAL, task)))
+    return ProfessionalBrief.model_validate(extract_json(runner.run(PROFESSIONAL, task, on_token)))
 
 
 def lay_questions(
@@ -90,6 +93,7 @@ def lay_questions(
     profile: UserProfile,
     brief: ProfessionalBrief,
     previous_qa: list[AnsweredQuestion],
+    on_token=None,
 ) -> list[LayQuestion]:
     history = ""
     if previous_qa:
@@ -104,7 +108,7 @@ def lay_questions(
                   "question": "你的问题",
                   "related_claim": "针对哪条要点"}}]}}
 最多 5 个问题；都看懂了就输出 {{"questions": []}}。"""
-    data = extract_json(runner.run(lay_role(profile), task))
+    data = extract_json(runner.run(lay_role(profile), task, on_token))
     return [LayQuestion.model_validate(q) for q in data.get("questions", [])]
 
 
@@ -113,6 +117,7 @@ def professional_answers(
     questions: list[LayQuestion],
     brief: ProfessionalBrief,
     chunks: list[RetrievedChunk],
+    on_token=None,
 ) -> list[AnsweredQuestion]:
     task = f"""证据片段：
 {_excerpts(chunks)}
@@ -126,7 +131,7 @@ def professional_answers(
 逐个用大白话回答，数字必须带 [DOC_NAME p.PAGE] 引用。只输出 JSON：
 {{"answers": [{{"answer": "回答", "citations": [{{"doc_name": "...", "page_num": 页码}}]}}]}}
 answers 顺序与问题一一对应，共 {len(questions)} 条。"""
-    data = extract_json(runner.run(PROFESSIONAL, task))
+    data = extract_json(runner.run(PROFESSIONAL, task, on_token))
     answers = data.get("answers", [])
     result = []
     for i, question in enumerate(questions):
@@ -147,6 +152,7 @@ def tell_story(
     brief: ProfessionalBrief,
     qa: list[AnsweredQuestion],
     feedback: str = "",
+    on_token=None,
 ) -> Story:
     qa_text = "\n".join(
         f"- [{qa.question.category.value}] 问：{qa.question.question}\n  答：{qa.answer}"
@@ -167,5 +173,5 @@ def tell_story(
 ## 为什么重要
 ## 风险
 ## 下季度关注点
-数字和 [DOC_NAME p.PAGE] 引用原样保留，不得新增或改动数字。"""
-    return Story(markdown=runner.run(STORYTELLER, task).strip())
+引用原样保留，不得新增数字；金额按系统要求换算成亿元/万元（两位小数）。"""
+    return Story(markdown=runner.run(STORYTELLER, task, on_token).strip())

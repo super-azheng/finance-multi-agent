@@ -8,6 +8,12 @@
 
 循环控制在这里而不是 CrewAI process 里：条件回边是确定性逻辑，
 不该交给模型决定；角色执行本身可走 CrewAI（见 runner.py）。
+
+on_event 回调（前端实时视图用）：事件 dict 含 type/stage，
+type ∈ stage_start/token/stage_done；token 带 delta，
+stage_done 带该阶段结构化产出 output。阶段 id：
+retrieve/brief/lay_questions/answers/story/verify（问答带 round，
+故事重写带 attempt）。
 """
 from __future__ import annotations
 
@@ -38,30 +44,73 @@ class FinanceStoryPipeline:
         self.max_qa_rounds = max_qa_rounds
         self.max_rewrites = max_rewrites
 
-    def run(self, question: str, artifacts_dir: str | Path | None = None) -> PipelineResult:
+    def run(self, question: str, artifacts_dir: str | Path | None = None,
+            on_event=None) -> PipelineResult:
+        def emit(type_: str, stage: str, **kw) -> None:
+            if on_event:
+                on_event({"type": type_, "stage": stage, **kw})
+
+        def token_cb(stage: str, **kw):
+            return lambda delta: emit("token", stage, delta=delta, **kw)
+
+        emit("stage_start", "retrieve")
         chunks = self.index.retrieve(question, top_k=self.top_k)
-        brief = professional_brief(self.runner, question, chunks)
+        emit("stage_done", "retrieve", output={
+            "chunks": [{"doc_name": c.doc_name, "page_num": c.page_num,
+                        "score": round(c.score, 3),
+                        "preview": c.text[:160]} for c in chunks]})
+
+        emit("stage_start", "brief")
+        brief = professional_brief(self.runner, question, chunks,
+                                   on_token=token_cb("brief"))
+        emit("stage_done", "brief", output=brief.model_dump())
 
         qa_rounds = []
         answered_so_far = []
-        for _ in range(self.max_qa_rounds):
-            questions = lay_questions(self.runner, self.profile, brief, answered_so_far)
+        for round_no in range(1, self.max_qa_rounds + 1):
+            emit("stage_start", "lay_questions", round=round_no)
+            questions = lay_questions(self.runner, self.profile, brief,
+                                      answered_so_far,
+                                      on_token=token_cb("lay_questions", round=round_no))
+            emit("stage_done", "lay_questions", round=round_no,
+                 output={"questions": [q.model_dump(mode="json") for q in questions]})
             if not questions:
                 break
-            answered = professional_answers(self.runner, questions, brief, chunks)
+            emit("stage_start", "answers", round=round_no)
+            answered = professional_answers(self.runner, questions, brief, chunks,
+                                            on_token=token_cb("answers", round=round_no))
+            emit("stage_done", "answers", round=round_no,
+                 output={"answers": [a.model_dump(mode="json") for a in answered]})
             qa_rounds.append(answered)
             answered_so_far += answered
 
-        story = tell_story(self.runner, question, brief, answered_so_far)
+        attempt = 1
+        emit("stage_start", "story", attempt=attempt)
+        story = tell_story(self.runner, question, brief, answered_so_far,
+                           on_token=token_cb("story", attempt=attempt))
+        emit("stage_done", "story", attempt=attempt,
+             output={"markdown": story.markdown})
+        emit("stage_start", "verify", attempt=attempt)
         verification = verify_story(story, brief, chunks)
+        emit("stage_done", "verify", attempt=attempt,
+             output=verification.model_dump())
         rewrites = 0
         while not verification.passed and rewrites < self.max_rewrites:
             rewrites += 1
+            attempt += 1
+            emit("stage_start", "story", attempt=attempt,
+                 feedback="；".join(verification.mismatches))
             story = tell_story(
                 self.runner, question, brief, answered_so_far,
                 feedback="；".join(verification.mismatches),
+                on_token=token_cb("story", attempt=attempt),
             )
+            emit("stage_done", "story", attempt=attempt,
+                 output={"markdown": story.markdown})
+            emit("stage_start", "verify", attempt=attempt)
             verification = verify_story(story, brief, chunks)
+            emit("stage_done", "verify", attempt=attempt,
+                 output=verification.model_dump())
 
         result = PipelineResult(
             question=question, brief=brief, qa_rounds=qa_rounds,

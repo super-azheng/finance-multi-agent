@@ -1,0 +1,180 @@
+"""财报多 Agent HTTP 服务：异步任务 + 增量事件流，供前端实时视图。
+
+- POST /tasks {code, year, question, endpoint, model, api_key, known, unknown}
+  -> {task_id}；后台线程跑五步流水线，模型配置只在内存用，
+  不落盘、不进日志、不回显。
+- GET /tasks/{id}/events?after=N -> {status, events:[{seq,ts,type,stage,...}]}
+  事件 type: task_start/stage_start/token/stage_done/task_done/task_error。
+- GET /companies -> 本地已有年报的公司清单
+- GET /health
+
+鉴权：环境变量 FINANCE_TOKEN 设置时要求 Bearer；数据目录
+FINANCE_DATA_DIR（默认仓库 data/），端口 FINANCE_PORT（默认 8770）。
+零框架依赖（stdlib http.server），部署镜像只需 pypdf/pydantic/httpx。
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+DATA_DIR = Path(os.environ.get("FINANCE_DATA_DIR", ROOT / "data"))
+TOKEN = os.environ.get("FINANCE_TOKEN", "")
+PORT = int(os.environ.get("FINANCE_PORT", "8770"))
+
+COMPANY_NAMES = {
+    "601398": "工商银行", "600519": "贵州茅台",
+    "601088": "中国神华", "003032": "传智教育",
+}
+
+_tasks: dict[str, dict] = {}
+_lock = threading.Lock()
+_index_cache: dict[str, object] = {}
+
+
+def list_companies() -> list[dict]:
+    out = []
+    reports = DATA_DIR / "ashare" / "reports"
+    if reports.exists():
+        for code_dir in sorted(reports.iterdir()):
+            years = sorted(
+                int(y.name) for y in code_dir.iterdir()
+                if y.is_dir() and (y / "annual.pdf").exists()
+            )
+            if years:
+                out.append({"code": code_dir.name,
+                            "name": COMPANY_NAMES.get(code_dir.name, code_dir.name),
+                            "years": years})
+    return out
+
+
+def _get_index(code: str, year: int):
+    key = f"{code}_{year}"
+    with _lock:
+        if key not in _index_cache:
+            from .ashare_index import AShareIndex
+            from .storage import report_key
+
+            pdf = DATA_DIR / "ashare" / "reports" / report_key(code, year, "annual")
+            if not pdf.exists():
+                raise FileNotFoundError(
+                    f"本地没有 {code} {year} 年报，先下载: "
+                    f"python scripts/ashare.py download --codes {code} --year {year}")
+            _index_cache[key] = AShareIndex.from_pdf(f"{code}_{year}_annual", pdf)
+        return _index_cache[key]
+
+
+def _emit(task: dict, event: dict) -> None:
+    with _lock:
+        event = {"seq": len(task["events"]) + 1, "ts": time.time(), **event}
+        task["events"].append(event)
+
+
+def _run_task(task_id: str, body: dict) -> None:
+    task = _tasks[task_id]
+    try:
+        from .llm import OpenAICompatibleModel
+        from .pipeline import FinanceStoryPipeline
+        from .runner import DirectRunner
+        from .schemas import UserProfile
+
+        code = str(body.get("code", "")).strip()
+        year = int(body.get("year", 2025))
+        question = str(body.get("question", "")).strip()
+        if not code or not question:
+            raise ValueError("code 与 question 必填")
+        # endpoint 兼容两种填法：https://api.deepseek.com 或 .../v1
+        endpoint = str(body.get("endpoint") or "https://api.deepseek.com").rstrip("/")
+        if not endpoint.endswith("/v1"):
+            endpoint += "/v1"
+        model = OpenAICompatibleModel(
+            api_key=str(body.get("api_key", "")),
+            base_url=endpoint,
+            model=str(body.get("model") or "deepseek-chat"),
+            timeout=300.0,
+        )
+        _emit(task, {"type": "task_start", "code": code, "year": year,
+                     "question": question,
+                     "company": COMPANY_NAMES.get(code, code)})
+        index = _get_index(code, year)
+        profile = UserProfile(
+            known=[s for s in str(body.get("known", "")).split(",") if s.strip()],
+            unknown=[s for s in str(body.get("unknown", "会计术语,财报结构")).split(",")
+                     if s.strip()],
+        )
+        pipeline = FinanceStoryPipeline(index, DirectRunner(model), profile)
+        result = pipeline.run(question, on_event=lambda e: _emit(task, e))
+        task["status"] = "done"
+        _emit(task, {"type": "task_done",
+                     "result": result.model_dump(mode="json")})
+    except Exception as exc:  # noqa: BLE001 - 错误回给前端展示
+        task["status"] = "error"
+        _emit(task, {"type": "task_error", "error": f"{type(exc).__name__}: {exc}"})
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # 不打日志，避免任何敏感信息落盘
+        pass
+
+    def _send(self, code: int, obj: dict) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authed(self) -> bool:
+        return not TOKEN or self.headers.get("Authorization") == f"Bearer {TOKEN}"
+
+    def do_GET(self):
+        url = urlparse(self.path)
+        if url.path == "/health":
+            return self._send(200, {"ok": True, "companies": len(list_companies())})
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        if url.path == "/companies":
+            return self._send(200, {"companies": list_companies()})
+        if url.path.startswith("/tasks/") and url.path.endswith("/events"):
+            task_id = url.path.split("/")[2]
+            task = _tasks.get(task_id)
+            if not task:
+                return self._send(404, {"error": "task not found"})
+            after = int(parse_qs(url.query).get("after", ["0"])[0])
+            with _lock:
+                events = [e for e in task["events"] if e["seq"] > after]
+            return self._send(200, {"status": task["status"], "events": events})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        if url.path != "/tasks":
+            return self._send(404, {"error": "not found"})
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError:
+            return self._send(400, {"error": "invalid json"})
+        task_id = uuid.uuid4().hex[:16]
+        _tasks[task_id] = {"status": "running", "events": []}
+        threading.Thread(target=_run_task, args=(task_id, body),
+                         daemon=True).start()
+        return self._send(202, {"task_id": task_id})
+
+
+def main() -> None:
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"finance-agent server on :{PORT}, data={DATA_DIR}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
