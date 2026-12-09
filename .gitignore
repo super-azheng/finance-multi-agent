@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+# 数据集不入库（CC BY-NC，运行 scripts/download_data.py 自行下载）
+data/*.jsonl
+data/*.pdf
+# 评估结果与索引缓存
+results/
+storage/

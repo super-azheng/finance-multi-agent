@@ -1,0 +1,10 @@
+# 第一块（数据接入 + 单 Agent 基线）实际用到的依赖
+llama-index-core>=0.14,<0.15
+llama-index-retrievers-bm25>=0.9,<1.0
+httpx>=0.28
+
+# 第二块（CrewAI 多角色编排）引入，已验证与上面版本可共存解析
+crewai>=1.15,<2.0
+
+# 开发/测试
+pytest>=8.0
