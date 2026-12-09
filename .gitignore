@@ -9,3 +9,7 @@ data/*.pdf
 # 评估结果与索引缓存
 results/
 storage/
+# A股数据层：PDF 原文/三表/清单库不入库（成分股名单 constituents.json 入库）
+data/ashare/reports/
+data/ashare/statements/
+data/ashare/manifest.db

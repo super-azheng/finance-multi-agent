@@ -35,10 +35,31 @@ CrewAI + LlamaIndex 财报分析多 Agent。解决的问题不是「写得专业
 
 - [x] 第一块：数据接入 + 单 Agent RAG 基线 + FinanceBench 评估（基线对照组）
 - [x] 第二块：五步多 Agent 流水线（专业 / 非专业 / 讲故事 / 工具核查）+ 理解度评估骨架 + 故事 CLI
-- [ ] 第三块：全量财报 PDF 接入（替代证据页语料）、混合检索 + rerank
+- [x] 第三块：A股数据层（红利低波50成分股 + 巨潮定期报告爬虫 + AKShare 三表 + 中文 BM25 索引）
+- [ ] 第四块补充：混合检索 + rerank、全量 50 家定期报告爬取
 - [ ] 第四块：基线 vs 多 Agent 对照评估与误差分析（真实模型跑分）
 
-**已知限制**：语料是 150 题的证据页集合，检索难度低于完整财报 PDF；第二块用 mock 模型验证了全流程与打回逻辑，真实模型效果待配 key 后跑分验证，指标口径会在 README 同步更新。
+**已知限制**：FinanceBench 语料是 150 题的证据页集合，检索难度低于完整财报 PDF；A股侧已接真实年报全文。真实模型效果待配 key 后跑分验证，指标口径会在 README 同步更新。
+
+## A股数据层（第三块）
+
+覆盖南方红利低波50ETF（515450，跟踪标普中国A股大盘红利低波50指数）成分股，数据双源：
+
+- **巨潮资讯（cninfo）**：证监会指定披露平台，定期报告 PDF 原文（年报/半年报/一季报/三季报，只下全文，排除摘要/H股公告）。爬虫带 cookie 会话、礼貌限速（>=1s/请求）、失败重试、清单去重跳过。
+- **AKShare（东方财富）**：ETF 持仓定成分股名单（半年报/年报全量披露期，占净值比例>0 过滤打新微量持仓）；三表关键字段（营收/净利润/总资产/经营现金流等）供核查比对。
+- **存储抽象**：`ReportStorage` 接口（存/取/列清单），当前本地磁盘实现 `data/ashare/reports/<代码>/<年份>/<类型>.pdf` + SQLite 清单（页数/大小/sha256/披露日期/巨潮URL）；OSS 实现只留接口与环境变量配置占位，扩到 500 家时切换不改调用方。50 家年报约 400MB/年，本地磁盘足够；500 家约 7.5GB/年建议 OSS 同地域存储。
+- **中文索引**：自带 CJK 字符 bigram 分词的 BM25（LlamaIndex BM25Retriever 默认分词对中文全零分，见 run-llama/llama_index#24812），切块保留页码，`retrieve` 接口与 PageIndex 一致，五步流水线直接复用。
+
+```bash
+python scripts/ashare.py constituents                 # 生成成分股名单 data/ashare/constituents.json（入库，注明来源时点）
+python scripts/ashare.py download --codes 601398,600519,601088 --year 2025
+python scripts/ashare.py download --all-constituents --year 2025 --type annual  # 全量50家年报，约400MB
+python scripts/ashare.py statements --codes 601398    # AKShare 三表关键字段
+python scripts/ashare.py list                         # 本地清单
+python scripts/story.py --ashare 601398 --year 2025 --question "2025年利润为什么增长，对散户意味着什么？"
+```
+
+PDF 原文、三表数据、清单库不入库（gitignore），成分股名单是公开信息入库。
 
 ## 双层评估
 
@@ -89,10 +110,16 @@ src/finance_agent/
   comprehension.py  # 理解度评估（故事答题计分）
   evaluate.py       # FinanceBench 计分逻辑
   llm.py            # OpenAI 兼容模型客户端（环境变量配置）
+  constituents.py   # 红利低波50成分股（AKShare ETF 持仓）
+  cninfo.py         # 巨潮资讯定期报告爬虫
+  storage.py        # 存储抽象（本地实现 + OSS 接口预留）+ SQLite 清单
+  statements.py     # AKShare 三表关键字段
+  ashare_index.py   # A股 PDF 按页提取 + CJK bigram BM25 索引
 scripts/
   download_data.py
   evaluate.py       # 基线评估
-  story.py          # 财报故事 CLI
+  story.py          # 财报故事 CLI（--ashare 走 A股年报）
+  ashare.py         # A股数据层 CLI（成分股/下载/三表/清单）
 tests/              # 离线单元测试（mock 模型）
 data/               # 仅下载说明，数据集不入库
 ```

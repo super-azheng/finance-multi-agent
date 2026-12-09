@@ -1,0 +1,261 @@
+{
+  "etf_code": "515450",
+  "etf_name": "南方红利低波50ETF",
+  "index": "标普中国A股大盘红利低波50指数",
+  "source": "AKShare fund_portfolio_hold_em（东方财富基金持仓）",
+  "as_of_period": "2026年2季度股票投资明细",
+  "fetched_at": "2026-12-09",
+  "count": 50,
+  "constituents": [
+    {
+      "code": "000651",
+      "name": "格力电器",
+      "weight_pct": 4.08
+    },
+    {
+      "code": "600642",
+      "name": "申能股份",
+      "weight_pct": 3.65
+    },
+    {
+      "code": "600023",
+      "name": "浙能电力",
+      "weight_pct": 3.64
+    },
+    {
+      "code": "600177",
+      "name": "雅戈尔",
+      "weight_pct": 3.61
+    },
+    {
+      "code": "601088",
+      "name": "中国神华",
+      "weight_pct": 3.06
+    },
+    {
+      "code": "001286",
+      "name": "陕西能源",
+      "weight_pct": 2.75
+    },
+    {
+      "code": "600350",
+      "name": "山东高速",
+      "weight_pct": 2.73
+    },
+    {
+      "code": "000895",
+      "name": "双汇发展",
+      "weight_pct": 2.71
+    },
+    {
+      "code": "600352",
+      "name": "浙江龙盛",
+      "weight_pct": 2.7
+    },
+    {
+      "code": "601668",
+      "name": "中国建筑",
+      "weight_pct": 2.62
+    },
+    {
+      "code": "000333",
+      "name": "美的集团",
+      "weight_pct": 2.57
+    },
+    {
+      "code": "002032",
+      "name": "苏泊尔",
+      "weight_pct": 2.46
+    },
+    {
+      "code": "600941",
+      "name": "中国移动",
+      "weight_pct": 2.42
+    },
+    {
+      "code": "601298",
+      "name": "青岛港",
+      "weight_pct": 2.37
+    },
+    {
+      "code": "601838",
+      "name": "成都银行",
+      "weight_pct": 2.36
+    },
+    {
+      "code": "001965",
+      "name": "招商公路",
+      "weight_pct": 2.27
+    },
+    {
+      "code": "601006",
+      "name": "大秦铁路",
+      "weight_pct": 2.26
+    },
+    {
+      "code": "600015",
+      "name": "华夏银行",
+      "weight_pct": 2.22
+    },
+    {
+      "code": "000858",
+      "name": "五粮液",
+      "weight_pct": 2.2
+    },
+    {
+      "code": "600887",
+      "name": "伊利股份",
+      "weight_pct": 2.19
+    },
+    {
+      "code": "601728",
+      "name": "中国电信",
+      "weight_pct": 2.11
+    },
+    {
+      "code": "600919",
+      "name": "江苏银行",
+      "weight_pct": 2.07
+    },
+    {
+      "code": "601169",
+      "name": "北京银行",
+      "weight_pct": 2.07
+    },
+    {
+      "code": "600900",
+      "name": "长江电力",
+      "weight_pct": 2.01
+    },
+    {
+      "code": "600377",
+      "name": "宁沪高速",
+      "weight_pct": 1.89
+    },
+    {
+      "code": "600519",
+      "name": "贵州茅台",
+      "weight_pct": 1.86
+    },
+    {
+      "code": "601328",
+      "name": "交通银行",
+      "weight_pct": 1.86
+    },
+    {
+      "code": "000001",
+      "name": "平安银行",
+      "weight_pct": 1.8
+    },
+    {
+      "code": "601939",
+      "name": "建设银行",
+      "weight_pct": 1.79
+    },
+    {
+      "code": "600873",
+      "name": "梅花生物",
+      "weight_pct": 1.78
+    },
+    {
+      "code": "601818",
+      "name": "光大银行",
+      "weight_pct": 1.77
+    },
+    {
+      "code": "601229",
+      "name": "上海银行",
+      "weight_pct": 1.74
+    },
+    {
+      "code": "601658",
+      "name": "邮储银行",
+      "weight_pct": 1.74
+    },
+    {
+      "code": "601916",
+      "name": "浙商银行",
+      "weight_pct": 1.74
+    },
+    {
+      "code": "601988",
+      "name": "中国银行",
+      "weight_pct": 1.72
+    },
+    {
+      "code": "600016",
+      "name": "民生银行",
+      "weight_pct": 1.7
+    },
+    {
+      "code": "600028",
+      "name": "中国石化",
+      "weight_pct": 1.62
+    },
+    {
+      "code": "601009",
+      "name": "南京银行",
+      "weight_pct": 1.59
+    },
+    {
+      "code": "601166",
+      "name": "兴业银行",
+      "weight_pct": 1.58
+    },
+    {
+      "code": "601398",
+      "name": "工商银行",
+      "weight_pct": 1.39
+    },
+    {
+      "code": "600886",
+      "name": "国投电力",
+      "weight_pct": 1.39
+    },
+    {
+      "code": "600019",
+      "name": "宝钢股份",
+      "weight_pct": 1.31
+    },
+    {
+      "code": "000423",
+      "name": "东阿阿胶",
+      "weight_pct": 1.3
+    },
+    {
+      "code": "601186",
+      "name": "中国铁建",
+      "weight_pct": 1.05
+    },
+    {
+      "code": "600600",
+      "name": "青岛啤酒",
+      "weight_pct": 1.04
+    },
+    {
+      "code": "601288",
+      "name": "农业银行",
+      "weight_pct": 0.99
+    },
+    {
+      "code": "601000",
+      "name": "唐山港",
+      "weight_pct": 0.78
+    },
+    {
+      "code": "603195",
+      "name": "公牛集团",
+      "weight_pct": 0.61
+    },
+    {
+      "code": "600132",
+      "name": "重庆啤酒",
+      "weight_pct": 0.47
+    },
+    {
+      "code": "603658",
+      "name": "安图生物",
+      "weight_pct": 0.33
+    }
+  ]
+}

@@ -4,6 +4,7 @@
 用法：
   python scripts/story.py --question "AMD 2022 年营收为什么增长，对散户意味着什么？"
   python scripts/story.py --company AMD --question "..." --runner crewai
+  python scripts/story.py --ashare 601398 --year 2025 --question "2025年利润为什么增长？"
 
 模型配置走环境变量 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL。
 中间产物（要点/问答/核查）落盘 results/story/ 便于调试。
@@ -31,11 +32,30 @@ def main() -> int:
     parser.add_argument("--known", default="", help="用户已知领域，逗号分隔")
     parser.add_argument("--unknown", default="会计术语,财报结构")
     parser.add_argument("--data", default=str(ROOT / "data" / "financebench_merged.jsonl"))
+    parser.add_argument("--ashare", default="", help="A股股票代码，走巨潮年报索引（需先 scripts/ashare.py download）")
+    parser.add_argument("--year", type=int, default=2025, help="A股报告年份")
+    parser.add_argument("--report-type", choices=["annual", "semi", "q1", "q3"], default="annual")
     parser.add_argument("--out", default=str(ROOT / "results" / "story"))
     args = parser.parse_args()
 
-    questions = load_questions(args.data)
-    index = PageIndex(corpus_pages(questions))
+    if args.ashare:
+        from finance_agent.ashare_index import AShareIndex
+        from finance_agent.storage import report_key
+
+        pdf = ROOT / "data" / "ashare" / "reports" / report_key(
+            args.ashare, args.year, args.report_type
+        )
+        if not pdf.exists():
+            print(
+                f"本地没有 {pdf}，先运行: python scripts/ashare.py download "
+                f"--codes {args.ashare} --year {args.year} --type {args.report_type}",
+                file=sys.stderr,
+            )
+            return 2
+        index = AShareIndex.from_pdf(f"{args.ashare}_{args.year}_{args.report_type}", pdf)
+    else:
+        questions = load_questions(args.data)
+        index = PageIndex(corpus_pages(questions))
     model = OpenAICompatibleModel()
     runner = CrewAIRunner(model) if args.runner == "crewai" else DirectRunner(model)
     profile = UserProfile(
