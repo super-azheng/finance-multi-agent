@@ -1,0 +1,90 @@
+"""角色执行器：同一套角色 prompt，两种跑法。
+
+- DirectRunner：直接调 ChatModel。测试和调试用，零框架开销。
+- CrewAIRunner：每个角色是一次 CrewAI Agent+Task+Crew 执行，
+  模型通过自定义 BaseLLM 接入同一 ChatModel（OpenAI 兼容接口，
+  配置走环境变量）。流水线的循环（问答轮次、核查打回）由
+  pipeline.py 控制，因为 CrewAI 的 sequential process 不支持
+  「校验不过就带着反馈重跑上一步」这种条件回边；角色编排
+  本身（人设、目标、任务描述）交给 CrewAI。
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Protocol
+
+from .llm import ChatModel
+
+
+@dataclass
+class Role:
+    name: str
+    goal: str
+    backstory: str
+    system_prompt: str
+
+
+class RoleRunner(Protocol):
+    def run(self, role: Role, task: str) -> str: ...
+
+
+class DirectRunner:
+    def __init__(self, model: ChatModel) -> None:
+        self.model = model
+
+    def run(self, role: Role, task: str) -> str:
+        return self.model.chat(role.system_prompt, task)
+
+
+class CrewAIRunner:
+    def __init__(self, model: ChatModel) -> None:
+        self.model = model
+
+    def run(self, role: Role, task: str) -> str:
+        os.environ.setdefault("CREWAI_TELEMETRY_OPT_OUT", "true")
+        from crewai import Agent, Crew, Process, Task
+        from crewai.llms.base_llm import BaseLLM
+
+        chat_model = self.model
+        system_prompt = role.system_prompt
+
+        class _ChatModelLLM(BaseLLM):
+            def call(self, messages, tools=None, callbacks=None,
+                     available_functions=None, from_task=None,
+                     from_agent=None, response_model=None):
+                # CrewAI 会拼自己的 system（人设）；我们用角色的
+                # system_prompt 替换，保证两种 runner 行为一致
+                user = "\n".join(
+                    str(m.get("content", ""))
+                    for m in messages
+                    if m.get("role") != "system"
+                )
+                return chat_model.chat(system_prompt, user)
+
+            def supports_function_calling(self) -> bool:
+                return False
+
+            def supports_stop_words(self) -> bool:
+                return False
+
+            def get_context_window_size(self) -> int:
+                return 128000
+
+        agent = Agent(
+            role=role.name,
+            goal=role.goal,
+            backstory=role.backstory,
+            llm=_ChatModelLLM(model="openai-compatible"),
+            verbose=False,
+        )
+        crew_task = Task(
+            description=task,
+            expected_output="严格按任务要求输出，不要多余解释",
+            agent=agent,
+        )
+        crew = Crew(
+            agents=[agent], tasks=[crew_task],
+            process=Process.sequential, verbose=False,
+        )
+        return crew.kickoff().raw

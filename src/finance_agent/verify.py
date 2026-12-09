@@ -1,0 +1,63 @@
+"""核查：故事里的关键数字必须能在证据里找到。
+
+工具校验优先于再找一个 Agent 复核：数字比对是确定性的，
+模型复核反而可能把对的改错。规则：
+- 抽故事中全部数字（排除页码引用里的数字和年份）；
+- 每个数字要在证据数字集合（要点 value + 证据片段原文）里
+  找到容差内匹配（相对误差 1%，百分比接受 12.5 与 0.125）；
+- 找不到即记为 mismatch，打回讲故事 Agent 重写。
+"""
+from __future__ import annotations
+
+import re
+
+from .evaluate import extract_numbers
+from .index import RetrievedChunk
+from .schemas import ProfessionalBrief, Story, VerificationResult
+
+_CITATION_SPAN_RE = re.compile(r"\[[^\[\]]+?\s+p\.\d+\]")
+
+
+# 讲解性数字豁免：100 是百分比讲解基数（「卖 100 块毛赚 45 块」），
+# 不是财报数字；年份同理。豁免清单保持最小，避免放过真错误。
+_EXEMPT = {100.0}
+
+
+def _story_numbers(markdown: str) -> list[float]:
+    # 先去掉引用 [DOC p.59]，页码不是财报数字
+    text = _CITATION_SPAN_RE.sub(" ", markdown)
+    return [
+        n for n in extract_numbers(text)
+        if n not in _EXEMPT and not (1990 <= n <= 2100 and n == int(n))
+    ]
+
+
+def _evidence_numbers(brief: ProfessionalBrief, chunks: list[RetrievedChunk]) -> list[float]:
+    nums: list[float] = []
+    for point in brief.points:
+        nums += extract_numbers(point.value)
+        nums += extract_numbers(point.claim)
+    for chunk in chunks:
+        nums += extract_numbers(chunk.text)
+    # 百分比双写法
+    return nums + [n / 100 for n in nums] + [n * 100 for n in nums]
+
+
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= max(0.01, 0.01 * abs(b))
+
+
+def verify_story(
+    story: Story, brief: ProfessionalBrief, chunks: list[RetrievedChunk]
+) -> VerificationResult:
+    evidence = _evidence_numbers(brief, chunks)
+    checked, mismatches = [], []
+    for num in _story_numbers(story.markdown):
+        checked.append(str(num))
+        if not any(_close(num, e) for e in evidence):
+            mismatches.append(f"数字 {num:g} 在证据中找不到出处")
+    missing = story.missing_sections()
+    mismatches += [f"故事缺少章节：{s}" for s in missing]
+    return VerificationResult(
+        passed=not mismatches, mismatches=mismatches, checked_numbers=checked
+    )
