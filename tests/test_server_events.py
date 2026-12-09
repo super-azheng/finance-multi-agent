@@ -24,6 +24,8 @@ STORY = """## 一句话结论
 收入 3.79 亿元，归母净亏损 9044.85 万元 [003032_2025_annual p.71]。
 ## 发生了什么
 收入增长但仍亏损。
+## 为什么会这样
+生意变大，成本控制住。
 ## 为什么重要
 增长未转化为盈利。
 ## 风险
@@ -35,10 +37,20 @@ STORY = """## 一句话结论
 class MockModel:
     def chat(self, system, user):
         if "专业财报分析师" in system:
+            if "复述的理解" in user:
+                return json.dumps({"verdict": "correct", "objections": [],
+                                   "answers": [], "core_points_covered": True,
+                                   "missing_core_points": []}, ensure_ascii=False)
             return json.dumps(BRIEF, ensure_ascii=False)
         if "财经专栏" in system:
             return STORY
-        return json.dumps({"questions": []})
+        if "口述总结" in user:
+            return json.dumps({"summary": "收入 3.79 亿元但还亏钱。",
+                               "understood_points": ["收入", "亏损"],
+                               "still_unclear": []}, ensure_ascii=False)
+        return json.dumps({"understanding": "收入涨了但还是亏的。",
+                           "questions": [], "understood_core": True},
+                          ensure_ascii=False)
 
 
 def test_pipeline_emits_stage_events():
@@ -52,7 +64,9 @@ def test_pipeline_emits_stage_events():
     assert stages == [
         ("stage_start", "retrieve"), ("stage_done", "retrieve"),
         ("stage_start", "brief"), ("stage_done", "brief"),
-        ("stage_start", "lay_questions"), ("stage_done", "lay_questions"),
+        ("stage_start", "dialogue_lay"), ("stage_done", "dialogue_lay"),
+        ("stage_start", "dialogue_pro"), ("stage_done", "dialogue_pro"),
+        ("stage_start", "lay_summary"), ("stage_done", "lay_summary"),
         ("stage_start", "story"), ("stage_done", "story"),
         ("stage_start", "verify"), ("stage_done", "verify"),
     ]

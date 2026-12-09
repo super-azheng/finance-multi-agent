@@ -32,6 +32,8 @@ BRIEF = {
 }
 
 QUESTIONS = {
+    "understanding": "我理解是 AMD 卖东西赚了更多钱，但毛利率是啥我不懂。",
+    "understood_core": False,
     "questions": [
         {"category": "term", "question": "毛利率是什么意思？", "related_claim": "毛利率 45%"},
         {"category": "so_what", "question": "营收增长对散户意味着什么？", "related_claim": ""},
@@ -39,6 +41,10 @@ QUESTIONS = {
 }
 
 ANSWERS = {
+    "verdict": "partially_correct",
+    "objections": ["营收增长不等于利润增长，还要看毛利率"],
+    "core_points_covered": True,
+    "missing_core_points": [],
     "answers": [
         {"answer": "毛利率 45% 就是卖 100 块东西毛赚 45 块 [AMD_2022_10K p.12]。",
          "citations": [{"doc_name": "AMD_2022_10K", "page_num": 12}]},
@@ -51,6 +57,8 @@ GOOD_STORY = """## 一句话结论
 AMD 2022 年营收 23.6 billion，生意在变大 [AMD_2022_10K p.12]。
 ## 发生了什么
 营收增长，毛利率 45% [AMD_2022_10K p.12]。
+## 为什么会这样
+生意变大，成本控制住。
 ## 为什么重要
 毛利率 45% 说明卖 100 块毛赚 45 块。
 ## 风险
@@ -71,22 +79,25 @@ class ScriptedModel:
 
     def chat(self, system: str, user: str) -> str:
         if "专业财报分析师" in system:
-            if "非专业读者的问题" in user:
+            if "复述的理解" in user:
                 return json.dumps(ANSWERS, ensure_ascii=False)
             return json.dumps(BRIEF, ensure_ascii=False)
-        if "非专业" in system or "散户" in system:
-            if "只根据下面这篇故事" in user:
-                question = user.rsplit("问题：", 1)[-1]
-                return "23.6" if "营收" in question else "45%"
-            self.lay_calls += 1
-            # 第一轮提问，第二轮表示看懂了
-            return json.dumps(QUESTIONS if self.lay_calls == 1 else {"questions": []},
-                              ensure_ascii=False)
         if "财经专栏作者" in system:
             self.story_calls += 1
             if self.bad_first_story and self.story_calls == 1:
                 return BAD_STORY
             return GOOD_STORY
+        if "非专业" in system or "散户" in system:
+            if "只根据下面这篇故事" in user:
+                question = user.rsplit("问题：", 1)[-1]
+                return "23.6" if "营收" in question else "45%"
+            if "口述总结" in user:
+                return json.dumps({
+                    "summary": "AMD 卖了 23.6 billion 的东西，毛利率 45%。",
+                    "understood_points": ["营收", "毛利率"],
+                    "still_unclear": []}, ensure_ascii=False)
+            self.lay_calls += 1
+            return json.dumps(QUESTIONS, ensure_ascii=False)
         raise AssertionError(f"未预期的 system prompt: {system[:50]}")
 
 
@@ -107,6 +118,11 @@ def test_pipeline_full_flow_with_rewrite(tmp_path):
     result = pipeline.run("AMD 2022 年营收为什么增长？", artifacts_dir=tmp_path)
     assert len(result.brief.points) == 2
     assert len(result.qa_rounds) == 1
+    assert len(result.dialogue) == 1
+    assert result.dialogue[0].verdict == "partially_correct"
+    assert result.dialogue[0].objections
+    assert result.dialogue_stop_reason == "understood"
+    assert result.lay_summary is not None and "23.6" in result.lay_summary.summary
     assert [qa.question.category.value for qa in result.qa_rounds[0]] == ["term", "so_what"]
     assert result.rewrite_count == 1  # 错数字被核查打回一次
     assert result.verification.passed

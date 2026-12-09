@@ -1,9 +1,11 @@
-"""五步流水线编排。
+"""流水线编排。
 
-1. 专业 Agent 读证据出结构化要点
-2. 非专业 Agent 按用户画像提问（最多 2 轮）
-3. 专业 Agent 逐个大白话回答（带引用）
-4. 讲故事 Agent 编织最终内容（固定五段结构）
+1. 专业 Agent 读证据出结构化要点（核心要点）
+2. 非专业↔专业对话循环（最多 5 轮）：非专业先复述理解再提问，
+   专业判定理解对错、提异议、回答，并判定核心要点是否搞清；
+   搞清即停，到上限也停
+3. 非专业口述总结自己的理解
+4. 讲故事 Agent 根据口述总结编故事（受众初一学生，分层标题）
 5. 工具核查数字与证据一致性，不通过带反馈打回重写（最多 2 轮）
 
 循环控制在这里而不是 CrewAI process 里：条件回边是确定性逻辑，
@@ -12,7 +14,7 @@
 on_event 回调（前端实时视图用）：事件 dict 含 type/stage，
 type ∈ stage_start/token/stage_done；token 带 delta，
 stage_done 带该阶段结构化产出 output。阶段 id：
-retrieve/brief/lay_questions/answers/story/verify（问答带 round，
+retrieve/brief/dialogue_lay/dialogue_pro/lay_summary/story/verify（对话带 round，
 故事重写带 attempt）。
 """
 from __future__ import annotations
@@ -21,10 +23,11 @@ import json
 from pathlib import Path
 
 from .index import PageIndex
-from .roles import (analyst_search_queries, lay_questions,
-                    professional_answers, professional_brief, tell_story)
+from .roles import (analyst_search_queries, lay_summarize, lay_turn,
+                    professional_brief, professional_dialogue_reply,
+                    tell_story)
 from .runner import RoleRunner
-from .schemas import PipelineResult, UserProfile
+from .schemas import DialogueRound, PipelineResult, UserProfile
 from .verify import verify_story
 
 
@@ -35,7 +38,7 @@ class FinanceStoryPipeline:
         runner: RoleRunner,
         profile: UserProfile | None = None,
         top_k: int = 8,
-        max_qa_rounds: int = 2,
+        max_dialogue_rounds: int = 5,
         max_rewrites: int = 2,
         searcher=None,
     ) -> None:
@@ -43,7 +46,7 @@ class FinanceStoryPipeline:
         self.runner = runner
         self.profile = profile or UserProfile()
         self.top_k = top_k
-        self.max_qa_rounds = max_qa_rounds
+        self.max_dialogue_rounds = max_dialogue_rounds
         self.max_rewrites = max_rewrites
         self.searcher = searcher
 
@@ -101,34 +104,58 @@ class FinanceStoryPipeline:
         emit("stage_done", "brief", output=brief.model_dump(),
              usage=stage_usage("brief", before))
 
-        qa_rounds = []
+        dialogue: list[DialogueRound] = []
         answered_so_far = []
-        for round_no in range(1, self.max_qa_rounds + 1):
-            emit("stage_start", "lay_questions", round=round_no)
+        stop_reason = "max_rounds"
+        for round_no in range(1, self.max_dialogue_rounds + 1):
+            emit("stage_start", "dialogue_lay", round=round_no)
             before = usage_snapshot()
-            questions = lay_questions(self.runner, self.profile, brief,
-                                      answered_so_far,
-                                      on_token=token_cb("lay_questions", round=round_no))
-            emit("stage_done", "lay_questions", round=round_no,
-                 output={"questions": [q.model_dump(mode="json") for q in questions]},
-                 usage=stage_usage("lay_questions", before))
-            if not questions:
+            understanding, questions, lay_understood = lay_turn(
+                self.runner, self.profile, brief, dialogue,
+                on_token=token_cb("dialogue_lay", round=round_no))
+            emit("stage_done", "dialogue_lay", round=round_no,
+                 output={"understanding": understanding,
+                         "questions": [q.model_dump(mode="json") for q in questions],
+                         "understood_core": lay_understood},
+                 usage=stage_usage("dialogue_lay", before))
+            emit("stage_start", "dialogue_pro", round=round_no)
+            before = usage_snapshot()
+            reply = professional_dialogue_reply(
+                self.runner, understanding, questions, brief, chunks,
+                on_token=token_cb("dialogue_pro", round=round_no))
+            emit("stage_done", "dialogue_pro", round=round_no,
+                 output={"verdict": reply["verdict"],
+                         "objections": reply["objections"],
+                         "answers": [a.model_dump(mode="json") for a in reply["answers"]],
+                         "core_points_covered": reply["core_points_covered"],
+                         "missing_core_points": reply["missing_core_points"]},
+                 usage=stage_usage("dialogue_pro", before))
+            dialogue.append(DialogueRound(
+                round=round_no, understanding=understanding, questions=questions,
+                verdict=reply["verdict"], objections=reply["objections"],
+                answers=reply["answers"],
+                core_points_covered=reply["core_points_covered"],
+                missing_core_points=reply["missing_core_points"]))
+            answered_so_far += reply["answers"]
+            # 终止判定：专业判定核心要点已搞清即停（专业是判定者，
+            # 非专业自评只作参考）；到最大轮数也停。
+            if reply["core_points_covered"]:
+                stop_reason = "understood"
                 break
-            emit("stage_start", "answers", round=round_no)
-            before = usage_snapshot()
-            answered = professional_answers(self.runner, questions, brief, chunks,
-                                            on_token=token_cb("answers", round=round_no))
-            emit("stage_done", "answers", round=round_no,
-                 output={"answers": [a.model_dump(mode="json") for a in answered]},
-                 usage=stage_usage("answers", before))
-            qa_rounds.append(answered)
-            answered_so_far += answered
+
+        emit("stage_start", "lay_summary")
+        before = usage_snapshot()
+        lay_summary = lay_summarize(self.runner, self.profile, brief, dialogue,
+                                    on_token=token_cb("lay_summary"))
+        emit("stage_done", "lay_summary", output=lay_summary.model_dump(),
+             usage=stage_usage("lay_summary", before))
 
         attempt = 1
         emit("stage_start", "story", attempt=attempt)
         before = usage_snapshot()
         story = tell_story(self.runner, question, brief, answered_so_far,
-                           on_token=token_cb("story", attempt=attempt))
+                           on_token=token_cb("story", attempt=attempt),
+                           lay_summary=lay_summary)
         emit("stage_done", "story", attempt=attempt,
              output={"markdown": story.markdown},
              usage=stage_usage("story", before))
@@ -147,6 +174,7 @@ class FinanceStoryPipeline:
                 self.runner, question, brief, answered_so_far,
                 feedback="；".join(verification.mismatches),
                 on_token=token_cb("story", attempt=attempt),
+                lay_summary=lay_summary,
             )
             emit("stage_done", "story", attempt=attempt,
                  output={"markdown": story.markdown},
@@ -159,7 +187,10 @@ class FinanceStoryPipeline:
         total = usage_snapshot() or {"input_tokens": 0, "output_tokens": 0,
                                       "total_tokens": 0, "calls": 0}
         result = PipelineResult(
-            question=question, brief=brief, qa_rounds=qa_rounds,
+            question=question, brief=brief,
+            qa_rounds=[d.answers for d in dialogue],
+            dialogue=dialogue, lay_summary=lay_summary,
+            dialogue_stop_reason=stop_reason,
             story=story, verification=verification, rewrite_count=rewrites,
             usage={**usage_by_stage, "total": total},
         )

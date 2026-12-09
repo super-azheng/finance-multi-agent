@@ -14,7 +14,9 @@ from .runner import Role, RoleRunner
 from .schemas import (
     AnsweredQuestion,
     Citation,
+    DialogueRound,
     LayQuestion,
+    LaySummary,
     ProfessionalBrief,
     Story,
     UserProfile,
@@ -40,18 +42,19 @@ PROFESSIONAL = Role(
 
 STORYTELLER = Role(
     name="讲故事的编辑",
-    goal="把财报要点和问答编织成好看、有条理、关键信息先行的故事",
+    goal="根据非专业读者的口述总结，把财报编成初一学生能看懂的分层故事",
     backstory="财经专栏作者，擅长把复杂财报讲成人话，但从不改数字",
     system_prompt=(
-        "你是一名财经专栏作者。把材料写成中文故事：好看、有条理、"
-        "有画面感，像给朋友讲一家公司这一年发生了什么；"
-        "最重要的关键信息摆在最开头，一句话结论必须包含最关键的"
-        "数字和判断，读者只看第一段就抓住重点；之后按因果链条"
-        "层层展开，不要堆砌要点。引用原样保留，绝不新增数字。"
+        "你是一名财经专栏作者。受众是刚读完小学六年级的初一学生："
+        "用他能懂的词和生活类比，不用没解释过的术语，句子短，一步一层。"
+        "根据非专业读者的口述总结来编故事：他理解到哪一层，故事就讲到哪一层，"
+        "他还不清楚的点要讲得更慢更细，不要跳过。"
+        "最重要的要点放最开头，读者只看第一段就抓住重点；之后循序渐进，"
+        "内容分多个层次，每层一段、每段一个标题，层层递进不要堆砌。"
+        "引用原样保留，绝不新增数字。"
         "金额数字必须人性化：>=1亿元写成 X.XX亿元，"
         ">=1万元写成 X.XX万元（四舍五入保留两位小数），不要写全精度"
         "原始金额如 379,371,427.41元；百分比和比率原样保留。"
-        "被提问到的点展开讲，没被问到的一笔带过。"
     ),
 )
 
@@ -194,6 +197,133 @@ answers 顺序与问题一一对应，共 {len(questions)} 条。"""
         )
     return result
 
+def _dialogue_history(dialogue: list[DialogueRound]) -> str:
+    if not dialogue:
+        return "（这是第一轮，还没有对话）"
+    parts = []
+    for d in dialogue:
+        parts.append(f"第{d.round}轮 你当时的理解：{d.understanding}")
+        for qa in d.answers:
+            parts.append(f"  你问：{qa.question.question}\n  专业答：{qa.answer}")
+        if d.objections:
+            parts.append("  专业异议：" + "；".join(d.objections))
+    return "\n".join(parts)
+
+
+def lay_turn(
+    runner: RoleRunner,
+    profile: UserProfile,
+    brief: ProfessionalBrief,
+    dialogue: list[DialogueRound],
+    on_token=None,
+) -> tuple[str, list[LayQuestion], bool]:
+    """非专业一轮发言：先复述理解，再提问；自评是否搞清核心要点。"""
+    task = f"""专业分析师的核心要点：
+{brief.model_dump_json(indent=2)}
+
+之前的对话：
+{_dialogue_history(dialogue)}
+
+现在轮到你发言。先用你自己的话说出你目前的理解（理解到哪说到哪，
+说错也没关系，专业人士会纠正你），再提出你还不懂的问题。
+只输出 JSON：
+{{"understanding": "你目前的理解，用你自己的话",
+  "questions": [{{"category": "term|number_relation|so_what",
+                  "question": "你的问题",
+                  "related_claim": "针对哪条要点"}}],
+  "understood_core": false}}
+最多 5 个问题。只有当你真能用自己的话把核心要点讲清楚、
+且没有问题了，understood_core 才填 true 且 questions 为空；
+别硬撑，不懂就问。"""
+    data = extract_json(runner.run(lay_role(profile), task, on_token))
+    questions = [LayQuestion.model_validate(q) for q in data.get("questions", [])]
+    return (str(data.get("understanding", "")), questions,
+            bool(data.get("understood_core")))
+
+
+def professional_dialogue_reply(
+    runner: RoleRunner,
+    understanding: str,
+    questions: list[LayQuestion],
+    brief: ProfessionalBrief,
+    chunks: list[RetrievedChunk],
+    on_token=None,
+) -> dict:
+    """专业一轮回复：判定理解对错、提异议、答问题、判定核心要点是否搞清。"""
+    task = f"""证据片段：
+{_excerpts(chunks)}
+
+你的核心要点：
+{brief.model_dump_json(indent=2)}
+
+非专业读者（刚接受完九年义务教育、成绩不太好的高一学生）复述的理解：
+{understanding}
+
+他提出的问题：
+{json.dumps([q.model_dump() for q in questions], ensure_ascii=False, indent=2)}
+
+你要做四件事：
+1. 判断他的理解对不对：verdict 填 correct（基本正确）/
+   partially_correct（对一部分）/ wrong（理解错了）。
+2. 提出异议：他理解错或漏掉的地方，逐条纠正，写进 objections；
+   没异议就空列表。
+3. 逐个回答他的问题：用生活类比一步步讲，不许跳步，
+   不许用新术语解释旧术语；数字必须带 [DOC_NAME p.PAGE] 引用。
+4. 判断他是否已经搞清你的核心要点：core_points_covered 填 true/false；
+   还没搞清的要点列进 missing_core_points。只有他理解基本正确
+   且核心要点都覆盖到，才填 true，不要放水。
+只输出 JSON：
+{{"verdict": "correct|partially_correct|wrong",
+  "objections": ["异议1"],
+  "answers": [{{"answer": "回答", "citations": [{{"doc_name": "...", "page_num": 页码}}]}}],
+  "core_points_covered": false,
+  "missing_core_points": ["还没搞清的要点"]}}
+answers 顺序与问题一一对应，共 {len(questions)} 条。"""
+    data = extract_json(runner.run(PROFESSIONAL, task, on_token))
+    answers = data.get("answers", [])
+    answered = []
+    for i, question in enumerate(questions):
+        item = answers[i] if i < len(answers) else {}
+        answered.append(AnsweredQuestion(
+            question=question,
+            answer=item.get("answer", ""),
+            citations=[Citation.model_validate(c) for c in item.get("citations", [])],
+        ))
+    return {
+        "verdict": str(data.get("verdict", "")),
+        "objections": [str(o) for o in data.get("objections", [])],
+        "answers": answered,
+        "core_points_covered": bool(data.get("core_points_covered")),
+        "missing_core_points": [str(m) for m in data.get("missing_core_points", [])],
+    }
+
+
+def lay_summarize(
+    runner: RoleRunner,
+    profile: UserProfile,
+    brief: ProfessionalBrief,
+    dialogue: list[DialogueRound],
+    on_token=None,
+) -> LaySummary:
+    """对话结束，非专业口述总结自己的理解（故事 Agent 的主要素材）。"""
+    task = f"""专业分析师的核心要点：
+{brief.model_dump_json(indent=2)}
+
+你和专业人士的完整对话：
+{_dialogue_history(dialogue)}
+
+对话结束。现在请你口述总结：用你自己的话，把你现在理解的这家公司
+的情况完整讲一遍，像讲给同桌听一样。只输出 JSON：
+{{"summary": "你的口述总结",
+  "understood_points": ["你已经搞清的要点"],
+  "still_unclear": ["你还没搞清的点，没有就空列表"]}}"""
+    data = extract_json(runner.run(lay_role(profile), task, on_token))
+    return LaySummary(
+        summary=str(data.get("summary", "")),
+        understood_points=[str(p) for p in data.get("understood_points", [])],
+        still_unclear=[str(p) for p in data.get("still_unclear", [])],
+    )
+
 
 def tell_story(
     runner: RoleRunner,
@@ -202,26 +332,43 @@ def tell_story(
     qa: list[AnsweredQuestion],
     feedback: str = "",
     on_token=None,
+    lay_summary: LaySummary | None = None,
 ) -> Story:
     qa_text = "\n".join(
         f"- [{qa.question.category.value}] 问：{qa.question.question}\n  答：{qa.answer}"
         for qa in qa
     ) or "（无提问）"
+    summary_text = ""
+    if lay_summary is not None:
+        summary_text = f"""
+
+非专业读者的口述总结（故事以此为主要素材，他理解到哪讲到哪；
+还没搞清的点讲得更慢更细）：
+{lay_summary.summary}
+已搞清：{"；".join(lay_summary.understood_points) or "无"}
+还没搞清：{"；".join(lay_summary.still_unclear) or "无"}"""
     feedback_text = f"\n\n上一稿核查未通过，必须修正：{feedback}" if feedback else ""
     task = f"""用户问题：{question}
 
-专业要点：
+专业要点（数字与引用以此为准，不得新增数字）：
 {brief.model_dump_json(indent=2)}
+{summary_text}
 
-非专业读者的提问与回答（被问到的点展开讲，没问到的一笔带过）：
+对话中的提问与回答（参考）：
 {qa_text}{feedback_text}
 
-写最终故事，中文 Markdown，固定结构（标题原样保留）：
+写最终故事，中文 Markdown，受众是刚读完小学六年级的初一学生：
+不用没解释过的术语，句子短，用生活类比，一步一层。
+最重要的要点放最开头；之后循序渐进分多个层次，
+每层一段、每段一个标题。固定结构（标题原样保留）：
 ## 一句话结论
 （最重要：关键数字+核心判断全摆在这里，只看这一段就抓住重点）
 ## 发生了什么
-（按因果链条讲，像讲故事一样有条理、好看）
+（第一层：先讲最表面的事，像讲故事一样）
+## 为什么会这样
+（第二层：再讲背后的原因，一步步来）
 ## 为什么重要
+（第三层：这对普通人意味着什么）
 ## 风险
 ## 下季度关注点
 引用原样保留，不得新增数字；金额按系统要求换算成亿元/万元（两位小数）。"""

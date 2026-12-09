@@ -53,8 +53,29 @@ class AnsweredQuestion(BaseModel):
     citations: list[Citation] = []
 
 
+class DialogueRound(BaseModel):
+    """一轮非专业↔专业对话：理解+提问 → 异议/判定+回答。"""
+
+    round: int
+    understanding: str = ""  # 非专业用自己的话复述的理解
+    questions: list[LayQuestion] = []
+    verdict: str = ""  # correct | partially_correct | wrong（专业对理解的判定）
+    objections: list[str] = []  # 专业提出的异议/纠正
+    answers: list[AnsweredQuestion] = []
+    core_points_covered: bool = False  # 专业判定核心要点已搞清
+    missing_core_points: list[str] = []
+
+
+class LaySummary(BaseModel):
+    """非专业对话结束后的口述总结，故事 Agent 的主要素材。"""
+
+    summary: str
+    understood_points: list[str] = []
+    still_unclear: list[str] = []
+
+
 # 讲故事 Agent 的固定结构：标题写死，完整性可自动校验
-STORY_SECTIONS = ["一句话结论", "发生了什么", "为什么重要", "风险", "下季度关注点"]
+STORY_SECTIONS = ["一句话结论", "发生了什么", "为什么会这样", "为什么重要", "风险", "下季度关注点"]
 
 
 class Story(BaseModel):
@@ -84,7 +105,10 @@ class UserProfile(BaseModel):
 class PipelineResult(BaseModel):
     question: str
     brief: ProfessionalBrief
-    qa_rounds: list[list[AnsweredQuestion]]
+    qa_rounds: list[list[AnsweredQuestion]] = []  # 兼容旧字段，由 dialogue 派生
+    dialogue: list[DialogueRound] = []
+    lay_summary: LaySummary | None = None
+    dialogue_stop_reason: str = ""  # understood | max_rounds
     story: Story
     verification: VerificationResult
     rewrite_count: int = 0

@@ -20,6 +20,8 @@ STORY = """## 一句话结论
 收入 3.79 亿元 [003032_2025_annual p.71]，但仍在亏损。
 ## 发生了什么
 收入增长。
+## 为什么会这样
+生意变大，成本控制住。
 ## 为什么重要
 增长未转化为盈利。
 ## 风险
@@ -41,11 +43,21 @@ class UsageModel:
         if "专业财报分析师" in system:
             if "联网搜索工具" in user:
                 return json.dumps({"queries": ["传智教育 行业背景"]})
+            if "复述的理解" in user:
+                return json.dumps({"verdict": "correct", "objections": [],
+                                   "answers": [], "core_points_covered": True,
+                                   "missing_core_points": []}, ensure_ascii=False)
             self.brief_prompts.append(user)
             return json.dumps(BRIEF, ensure_ascii=False)
         if "财经专栏" in system:
             return STORY
-        return json.dumps({"questions": []})
+        if "口述总结" in user:
+            return json.dumps({"summary": "收入涨了但还亏。",
+                               "understood_points": [], "still_unclear": []},
+                              ensure_ascii=False)
+        return json.dumps({"understanding": "收入涨了但还亏。",
+                           "questions": [], "understood_core": True},
+                          ensure_ascii=False)
 
 
 class FakeSearcher:
@@ -67,12 +79,14 @@ def test_usage_per_stage_and_total():
     result = FinanceStoryPipeline(
         _index(), DirectRunner(model), searcher=FakeSearcher()).run(
         "为什么亏损", on_event=events.append)
-    # brief 阶段 2 次调用（搜索决策+要点），lay 1 次，story 1 次
+    # brief 2 次（搜索决策+要点），对话 lay/pro 各 1，总结 1，story 1
     assert result.usage["brief"]["total_tokens"] == 300
-    assert result.usage["lay_questions"]["total_tokens"] == 150
+    assert result.usage["dialogue_lay"]["total_tokens"] == 150
+    assert result.usage["dialogue_pro"]["total_tokens"] == 150
+    assert result.usage["lay_summary"]["total_tokens"] == 150
     assert result.usage["story"]["total_tokens"] == 150
-    assert result.usage["total"]["total_tokens"] == 600
-    assert result.usage["total"]["input_tokens"] == 400
+    assert result.usage["total"]["total_tokens"] == 900
+    assert result.usage["total"]["input_tokens"] == 600
     done = {e["stage"]: e for e in events if e["type"] == "stage_done"}
     assert done["brief"]["usage"]["calls"] == 2
     assert done["story"]["usage"]["output_tokens"] == 50
@@ -98,6 +112,7 @@ def test_no_searcher_no_search_call():
         "为什么亏损", on_event=events.append)
     assert not [e for e in events if e["type"] == "search"]
     assert result.usage["brief"]["calls"] == 1
+    assert result.dialogue_stop_reason == "understood"
 
 
 def test_lay_persona_is_struggling_high_schooler():
