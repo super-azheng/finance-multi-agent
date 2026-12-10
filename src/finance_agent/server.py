@@ -3,8 +3,10 @@
 - POST /tasks {code, year, question, endpoint, model, api_key, known, unknown}
   -> {task_id}；后台线程跑两组对话循环流水线（找线↔挑战者、爆款写手↔小白），模型配置只在内存用，
   不落盘、不进日志、不回显。
-- GET /tasks/{id}/events?after=N -> {status, events:[{seq,ts,type,stage,...}]}
+- GET /tasks/{id}/events?after=N -> {status, events:[{seq,ts,type,stage,...}], partial}
   事件 type: task_start/stage_start/token/stage_done/task_done/task_error。
+  失败时 task_error 与响应 partial 带已完成轮次/阶段，partial_events 带
+  失败前的非 token 事件，前端可保存展示失败进度（新增字段，向后兼容）。
 - GET /companies -> 本地已有年报的公司清单
 - GET /health
 
@@ -118,8 +120,23 @@ def _run_task(task_id: str, body: dict) -> None:
         _emit(task, {"type": "task_done",
                      "result": result.model_dump(mode="json")})
     except Exception as exc:  # noqa: BLE001 - 错误回给前端展示
-        task["status"] = "error"
-        _emit(task, {"type": "task_error", "error": f"{type(exc).__name__}: {exc}"})
+        _fail_task(task, exc)
+
+
+def _fail_task(task: dict, exc: Exception) -> None:
+    """任务失败：task_error 带 partial（已完成轮次/阶段）与
+    partial_events（失败前的非 token 事件），前端可保存展示进度；
+    status 响应也带 partial。旧字段 error/status 不变，向后兼容。"""
+    partial = getattr(exc, "partial", None) or {}
+    with _lock:
+        partial_events = [e for e in task["events"]
+                          if e.get("type") != "token"]
+    task["status"] = "error"
+    task["partial"] = partial
+    _emit(task, {"type": "task_error",
+                 "error": f"{type(exc).__name__}: {exc}",
+                 "partial": partial,
+                 "partial_events": partial_events})
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -153,7 +170,9 @@ class Handler(BaseHTTPRequestHandler):
             after = int(parse_qs(url.query).get("after", ["0"])[0])
             with _lock:
                 events = [e for e in task["events"] if e["seq"] > after]
-            return self._send(200, {"status": task["status"], "events": events})
+            return self._send(200, {"status": task["status"],
+                                    "events": events,
+                                    "partial": task.get("partial")})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):

@@ -442,6 +442,46 @@ SIMPLE_LAY = Role(
 )
 
 
+JSON_MAX_ATTEMPTS = 3  # 首试 + 2 次重试，只重试出坏 JSON 的那一步
+
+
+def run_json(runner, role, task, on_token=None,
+             max_attempts: int = JSON_MAX_ATTEMPTS) -> dict:
+    """跑一个只输出 JSON 的 agent：解析失败把错误回喂模型重试该步。
+
+    - extract_json 已做尽力修复，仍失败才重试；重试提示带解析错误
+      与上次输出节选，要求只输出合法 JSON。
+    - 流式 on_token 只挂首试：重试的 token 不再推送，避免前端同一
+      气泡里拼上两份 JSON；stage_done 的结构化 output 才是准的。
+    - usage 不做特殊处理：每次 runner.run 都真实计入 runner 累计，
+      pipeline 按 stage 前后差值统计，重试消耗如实算进该 stage，
+      不重复计数。
+    - 耗尽抛 ValueError，带角色名与最后一次解析错误。
+    """
+    last_error: Exception | None = None
+    prompt = task
+    for attempt in range(1, max_attempts + 1):
+        raw = runner.run(role, prompt,
+                         on_token if attempt == 1 else None)
+        try:
+            return extract_json(raw)
+        except ValueError as exc:
+            last_error = exc
+            prompt = (
+                f"{task}\n\n【重要】你上一次的输出不是合法 JSON，"
+                f"解析错误：{exc}\n上一次输出（节选）：\n"
+                f"{(raw or '')[:1500]}\n"
+                "请重新完成上面的任务，只输出一个合法的 JSON 对象："
+                "不要代码块、不要任何解释文字；结构符号只用英文 "
+                ': , { } [ ]，不要用中文标点；字符串里的双引号必须'
+                '转义为 \\" 或改用中文引号「」；不要尾逗号。'
+            )
+    raise ValueError(
+        f"{role.name} 输出 JSON 解析失败"
+        f"（共尝试 {max_attempts} 次）: {last_error}"
+    ) from last_error
+
+
 def _thread_history(rounds: list) -> str:
     if not rounds:
         return "（第一轮，还没有交锋）"
@@ -483,7 +523,7 @@ def finder_turn(runner, question, chunks, rounds, on_token=None,
                    "numbers": [{{"label": "收入", "value": "3.79亿元",
                                  "citation": {{"doc_name": "证据标题里的 DOC_NAME", "page_num": 页码}}}}],
                    "why": "为什么这条最核心"}}]}}"""
-    return extract_json(runner.run(THREAD_FINDER, task, on_token))
+    return run_json(runner, THREAD_FINDER, task, on_token)
 
 
 def challenger_turn(runner, question, chunks, candidates, rounds,
@@ -510,7 +550,7 @@ final_thread 给出这条线（可微调措辞，数字最多 3 个、必须来�
   "accepted": false,
   "verdict": "你的结论：为什么还不行 / 为什么这条可以",
   "final_thread": null}}"""
-    return extract_json(runner.run(CHALLENGER, task, on_token))
+    return run_json(runner, CHALLENGER, task, on_token)
 
 
 def writer_draft(runner, thread, on_token=None) -> str:
@@ -559,4 +599,4 @@ judgement 一句话说清依据。懂得约七八成（ratio>=0.7）且稿子≤
 全文≤150字、最多3个数字、一段话。
 只输出 JSON：
 {{"understood_ratio": 0.5, "judgement": "依据", "done": false, "rewrite": "改写稿或空字符串"}}"""
-    return extract_json(runner.run(VIRAL_WRITER, task, on_token))
+    return run_json(runner, VIRAL_WRITER, task, on_token)

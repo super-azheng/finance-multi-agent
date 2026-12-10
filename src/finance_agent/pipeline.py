@@ -12,6 +12,9 @@
 不要核查 agent（az 明确去掉）：数字准确性靠写手上下文只有主线数字，
 外加确定性的形式检查（字数/数字个数）不让写手提前收尾。
 
+JSON agent（找线/挑战者/写手判断）解析失败只重试该步（共 3 次），
+坏 JSON 先经 extract_json 容错修复；仍失败抛 PipelineError，
+partial 带已完成轮次/阶段/usage，任务失败不丢进度。
 on_event 事件：type ∈ stage_start/token/stage_done/search，
 stage ∈ retrieve/thread_finder/challenger/writer/lay/writer_judge
 （对话阶段带 round），stage_done 带 output 与 usage。
@@ -30,6 +33,20 @@ from .schemas import (STORY_MAX_CHARS, STORY_MAX_NUMBERS, CandidateThread,
                       WriterRound)
 
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+class PipelineError(RuntimeError):
+    """流水线失败，带已完成进度 partial（轮次/阶段输出/usage）。
+
+    server 把 partial 随 task_error 事件和 status 响应返回，前端
+    能保存展示失败前的进度，而不是整任务白跑。partial 结构：
+    {last_stage, last_round, thread_rounds, writer_rounds,
+     final_thread, completed_stages, usage}，均为 JSON 可序列化。
+    """
+
+    def __init__(self, message: str, partial: dict | None = None):
+        super().__init__(message)
+        self.partial = partial or {}
 
 
 def count_numbers(text: str) -> int:
@@ -58,7 +75,51 @@ class FinanceStoryPipeline:
 
     def run(self, question: str, artifacts_dir: str | Path | None = None,
             on_event=None) -> PipelineResult:
+        """失败时抛 PipelineError，partial 带已完成轮次/阶段/usage。"""
+        self._progress: dict = {
+            "last_stage": None, "last_round": None,
+            "thread_rounds": [], "writer_rounds": [],
+            "final_thread": None, "completed_stages": [],
+            "usage_by_stage": {},
+        }
+        try:
+            return self._run(question, artifacts_dir, on_event)
+        except PipelineError:
+            raise
+        except Exception as exc:
+            raise PipelineError(
+                f"{type(exc).__name__}: {exc}",
+                partial=self._partial_snapshot(),
+            ) from exc
+
+    def _partial_snapshot(self) -> dict:
+        p = getattr(self, "_progress", {})
+        final = p.get("final_thread")
+        return {
+            "last_stage": p.get("last_stage"),
+            "last_round": p.get("last_round"),
+            "thread_rounds": [r.model_dump(mode="json")
+                              for r in p.get("thread_rounds", [])],
+            "writer_rounds": [r.model_dump(mode="json")
+                              for r in p.get("writer_rounds", [])],
+            "final_thread": (final.model_dump(mode="json")
+                             if final is not None else None),
+            "completed_stages": list(p.get("completed_stages", [])),
+            "usage": {**p.get("usage_by_stage", {}),
+                      "total": dict(getattr(self.runner,
+                                            "total_usage", {}) or {})},
+        }
+
+    def _run(self, question: str, artifacts_dir: str | Path | None = None,
+             on_event=None) -> PipelineResult:
         def emit(type_: str, stage: str, **kw) -> None:
+            self._progress["last_stage"] = stage
+            if "round" in kw:
+                self._progress["last_round"] = kw["round"]
+            if type_ == "stage_done":
+                self._progress["completed_stages"].append(
+                    {"stage": stage, "round": kw.get("round"),
+                     "output": kw.get("output")})
             if on_event:
                 on_event({"type": type_, "stage": stage, **kw})
 
@@ -66,6 +127,7 @@ class FinanceStoryPipeline:
             return lambda delta: emit("token", stage, delta=delta, **kw)
 
         usage_by_stage: dict[str, dict] = {}
+        self._progress["usage_by_stage"] = usage_by_stage
 
         def usage_snapshot() -> dict:
             return dict(getattr(self.runner, "total_usage", {}) or {})
@@ -109,6 +171,7 @@ class FinanceStoryPipeline:
 
         # ---- 第一组：找线 ↔ 挑战者 ----
         thread_rounds: list[ThreadRound] = []
+        self._progress["thread_rounds"] = thread_rounds
         final_thread: CandidateThread | None = None
         thread_stop = "max_rounds"
         for round_no in range(1, self.max_thread_rounds + 1):
@@ -160,9 +223,11 @@ class FinanceStoryPipeline:
                 raise RuntimeError("找线 agent 未提出任何候选主线")
             final_thread = last[0]
         final_thread.numbers = final_thread.numbers[:STORY_MAX_NUMBERS]
+        self._progress["final_thread"] = final_thread
 
         # ---- 第二组：爆款写手 ↔ 小白 ----
         writer_rounds: list[WriterRound] = []
+        self._progress["writer_rounds"] = writer_rounds
         writer_stop = "max_rounds"
         draft = ""
         for round_no in range(1, self.max_writer_rounds + 1):

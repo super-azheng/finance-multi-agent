@@ -161,14 +161,264 @@ class PipelineResult(BaseModel):
     rewrite_count: int = 0
 
 
+def _balanced_object(text: str, start: int) -> str | None:
+    """从 start 处的 { 起扫描配平的完整对象（跳过字符串内的括号）。"""
+    depth = 0
+    in_str = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None  # 没配平（截断/引号没闭合），交给修复逻辑处理整段
+
+
+def _json_candidates(text: str) -> list[str]:
+    """按可信度列出候选 JSON 串：代码块 → 首个配平对象 → 首尾大括号段。"""
+    out: list[str] = []
+    for fence in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.S):
+        body = fence.group(1).strip()
+        if "{" in body:
+            out.append(body[body.find("{"):])
+    starts = [m.start() for m in re.finditer(r"\{", text)][:5]
+    if starts:
+        first_balanced = _balanced_object(text, starts[0])
+        later_balanced = [b for s in starts[1:]
+                          if (b := _balanced_object(text, s))]
+        if first_balanced:
+            # 首个 { 能配平：先它，再后面的完整对象（散文里的大括号
+            # 冒充时靠后面那个），最后整段
+            out += [first_balanced, *later_balanced, text[starts[0]:]]
+        else:
+            # 首个 { 没配平（截断）：整段修复优先于内层小对象，
+            # 否则会丢掉外层结构只剩内层
+            out += [text[starts[0]:], *later_balanced]
+    # 去重保序
+    seen: set[str] = set()
+    return [c for c in out if not (c in seen or seen.add(c))]
+
+
+# 结构位置的中文/全角标点 → ASCII（字符串内容里的不碰）
+_STRUCT_PUNCT = {"：": ":", "，": ",", "；": ",", "｛": "{", "｝": "}",
+                 "［": "[", "］": "]", "、": ","}
+_PY_LITERALS = {"True": "true", "False": "false", "None": "null"}
+
+
+def _repair_json(s: str) -> str:
+    """常见坏 JSON 的确定性修复一遍：中文结构标点、单/中文引号、
+    尾逗号、裸键名、Python 字面量。只动结构位置，字符串内容原样保留。"""
+    out: list[str] = []
+    i, n = 0, len(s)
+    prev_sig = ""  # 上一个结构位置的非空白字符
+    while i < n:
+        ch = s[i]
+        if ch == '"':  # 双引号字符串：原样拷贝（含转义）
+            j = i + 1
+            while j < n:
+                if s[j] == "\\":
+                    j += 2
+                    continue
+                if s[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(s[i:j])
+            prev_sig = '"'
+            i = j
+            continue
+        if ch in "'“":  # 单引号/中文引号字符串 → 双引号
+            closer = "'" if ch == "'" else "”"
+            j = i + 1
+            buf: list[str] = []
+            while j < n and s[j] != closer:
+                if s[j] == "\\" and j + 1 < n:
+                    buf.append(s[j + 1])
+                    j += 2
+                else:
+                    buf.append(s[j])
+                    j += 1
+            out.append(json.dumps("".join(buf), ensure_ascii=False))
+            prev_sig = '"'
+            i = j + 1
+            continue
+        if ch in _STRUCT_PUNCT:
+            mapped = _STRUCT_PUNCT[ch]
+            if mapped == ",":
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                if prev_sig in "{[," or (j < n and s[j] in "}]｝］"):
+                    i += 1  # 多余逗号/中文尾逗号直接丢
+                    continue
+            out.append(mapped)
+            prev_sig = mapped
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            if j < n and s[j] in "}]":
+                i += 1  # 尾逗号丢弃
+                continue
+            out.append(ch)
+            prev_sig = ch
+            i += 1
+            continue
+        if ch.isalpha() or ch == "_":  # 裸词：键名 / Python 字面量
+            j = i
+            while j < n and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            word = s[i:j]
+            k = j
+            while k < n and s[k] in " \t":
+                k += 1
+            if word in _PY_LITERALS and not (k < n and s[k] == ":"):
+                out.append(_PY_LITERALS[word])
+            elif prev_sig in "{," and k < n and s[k] in ":：":
+                out.append(json.dumps(word))
+            else:
+                out.append(word)
+            prev_sig = "x"
+            i = j
+            continue
+        out.append(ch)
+        if ch not in " \t\r\n":
+            prev_sig = ch
+        i += 1
+    return "".join(out)
+
+
+def _close_truncated(s: str) -> str:
+    """补齐截断的 JSON：未闭合字符串补引号，未配平括号按栈补齐。"""
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in s:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack:
+            stack.pop()
+    if in_str:
+        s += '"'
+    # 补括号前若以逗号/冒号结尾，先去掉悬空符号
+    s = s.rstrip()
+    while s and s[-1] in ",:":
+        s = s[:-1].rstrip()
+    return s + "".join(reversed(stack))
+
+
+def _loads_with_fixes(s: str) -> dict:
+    """json.loads，失败时按错误位置迭代修复（未转义引号/缺逗号/
+    控制字符/非法转义/尾部多余数据/裸值），上限 25 次。"""
+    for _ in range(25):
+        try:
+            data = json.loads(s)
+        except json.JSONDecodeError as exc:
+            pos, msg = exc.pos, exc.msg
+            fixed = None
+            if msg.startswith("Extra data"):
+                fixed = s[:pos]  # 只取首个完整对象
+            elif msg.startswith("Invalid control character"):
+                esc = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(s[pos], " ")
+                fixed = s[:pos] + esc + s[pos + 1:]
+            elif msg.startswith("Invalid \\escape"):
+                fixed = s[:pos] + "\\" + s[pos:]  # \x → \\x 保留原文
+            elif msg.startswith("Unterminated string"):
+                fixed = _close_truncated(s)
+            elif msg.startswith(("Expecting ',' delimiter",
+                                 "Expecting ':' delimiter")):
+                delim = "," if "','" in msg else ":"
+                here = s[pos] if pos < len(s) else ""
+                back = pos - 1
+                while back >= 0 and s[back] in " \t\r\n":
+                    back -= 1
+                if here and here not in '"{}[]0123456789-tfn' \
+                        and back >= 0 and s[back] == '"':
+                    # 字符串内未转义引号让字符串提前结束：转义它，
+                    # 下一轮再处理配对的那个
+                    fixed = s[:back] + '\\"' + s[back + 1:]
+                elif here:
+                    fixed = s[:pos] + delim + s[pos:]  # 缺分隔符，补上
+            elif msg.startswith("Expecting value"):
+                # 裸值（如 {"a": 是}）：把到 ,/}/] 为止的词包成字符串
+                end = pos
+                while end < len(s) and s[end] not in ",}]":
+                    end += 1
+                token = s[pos:end].strip()
+                if token and not token[0].isdigit():
+                    fixed = (s[:pos] + json.dumps(token, ensure_ascii=False)
+                             + s[end:])
+            elif msg.startswith("Expecting property name"):
+                # {"a": 1, } 尾逗号漏网或单引号键：再修一遍/删逗号
+                back = pos - 1
+                while back >= 0 and s[back] in " \t\r\n":
+                    back -= 1
+                if back >= 0 and s[back] == ",":
+                    fixed = s[:back] + s[back + 1:]
+            if fixed is None or fixed == s:
+                raise
+            s = fixed
+            continue
+        if not isinstance(data, dict):
+            raise ValueError(f"模型输出不是 JSON 对象: {type(data).__name__}")
+        return data
+    raise ValueError("JSON 修复次数超限仍无法解析")
+
+
 def extract_json(text: str) -> dict:
-    """从模型输出里抽 JSON：容忍 ```json 代码块和前后废话。"""
+    """从模型输出里抽首个完整 JSON 对象，尽力容错后仍须 loads 成功。
+
+    容忍：```json 代码块、前后散文、尾逗号、结构位置的中文标点
+    （：，；）、单引号/中文引号、裸键名、True/False/None、字符串内
+    未转义引号/裸换行/非法转义、缺逗号、截断未配平。修不好抛
+    ValueError（调用方据此把错误回喂模型重试该步）。
+    """
     text = (text or "").strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
-    candidate = fence.group(1) if fence else text
-    if not candidate.startswith("{"):
-        start, end = candidate.find("{"), candidate.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError(f"模型输出中找不到 JSON: {text[:200]}")
-        candidate = candidate[start : end + 1]
-    return json.loads(candidate)
+    candidates = _json_candidates(text)
+    if not candidates:
+        raise ValueError(f"模型输出中找不到 JSON: {text[:200]}")
+    last_error: Exception | None = None
+    for candidate in candidates:
+        repaired = _repair_json(candidate)
+        # 原样能解析最可信；其次确定性修复版（中文引号等先修对，
+        # 免得迭代修复把裸值连引号一起包进字符串）；最后原文迭代修复
+        attempts = [repaired, candidate, _close_truncated(repaired)]
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, dict):
+                return data
+        except ValueError as exc:
+            last_error = exc
+        for attempt in attempts:
+            try:
+                return _loads_with_fixes(attempt)
+            except ValueError as exc:  # JSONDecodeError 也是 ValueError
+                last_error = exc
+    raise ValueError(
+        f"模型输出 JSON 解析失败: {last_error}；原文节选: {text[:200]}"
+    ) from last_error
