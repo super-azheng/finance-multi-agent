@@ -180,10 +180,20 @@ class FinanceStoryPipeline:
         for round_no in range(1, self.max_thread_rounds + 1):
             emit("stage_start", "thread_finder", round=round_no)
             before = usage_snapshot()
-            found = finder_turn(
-                self.runner, question, chunks, thread_rounds,
-                on_token=token_cb("thread_finder", round=round_no),
-                web_results=web_results or None)
+            try:
+                found = finder_turn(
+                    self.runner, question, chunks, thread_rounds,
+                    on_token=token_cb("thread_finder", round=round_no),
+                    web_results=web_results or None)
+            except ValueError as exc:
+                # 只兜空候选，坏 JSON 仍按原语义失败保留进度
+                if "candidates" not in str(exc):
+                    raise
+                # 本轮找线重试耗尽仍无候选：前面轮次已有候选就不整任务失败，
+                # 落到下面用最近一轮非空候选兜底；一轮都没有才抛。
+                if any(r.candidates for r in thread_rounds):
+                    break
+                raise
             candidates = [CandidateThread.model_validate(c)
                           for c in found.get("candidates", [])][:3]
             finder_response = str(found.get("response", ""))
@@ -221,7 +231,8 @@ class FinanceStoryPipeline:
                 break
         if final_thread is None:
             # 到最大轮数仍未认可：用最后一轮首条候选兜底，不让任务失败
-            last = thread_rounds[-1].candidates if thread_rounds else []
+            last = next((r.candidates for r in reversed(thread_rounds)
+                         if r.candidates), [])
             if not last:
                 raise RuntimeError("找线 agent 未提出任何候选主线")
             final_thread = last[0]

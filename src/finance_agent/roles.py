@@ -454,7 +454,7 @@ JSON_MAX_ATTEMPTS = 3  # 首试 + 2 次重试，只重试出坏 JSON 的那一�
 
 
 def run_json(runner, role, task, on_token=None,
-             max_attempts: int = JSON_MAX_ATTEMPTS) -> dict:
+             max_attempts: int = JSON_MAX_ATTEMPTS, validate=None) -> dict:
     """跑一个只输出 JSON 的 agent：解析失败把错误回喂模型重试该步。
 
     - extract_json 已做尽力修复，仍失败才重试；重试提示带解析错误
@@ -472,12 +472,15 @@ def run_json(runner, role, task, on_token=None,
         raw = runner.run(role, prompt,
                          on_token if attempt == 1 else None)
         try:
-            return extract_json(raw)
+            data = extract_json(raw)
+            if validate is not None:
+                validate(data)  # 结构合法但内容不合格（如空候选）也重试该步
+            return data
         except ValueError as exc:
             last_error = exc
             prompt = (
-                f"{task}\n\n【重要】你上一次的输出不是合法 JSON，"
-                f"解析错误：{exc}\n上一次输出（节选）：\n"
+                f"{task}\n\n【重要】你上一次的输出不合格，"
+                f"解析错误/不合格原因：{exc}\n上一次输出（节选）：\n"
                 f"{(raw or '')[:1500]}\n"
                 "请重新完成上面的任务，只输出一个合法的 JSON 对象："
                 "不要代码块、不要任何解释文字；结构符号只用英文 "
@@ -544,7 +547,17 @@ implication 对公司意味着什么；watch_signal 接下来看什么信号。
                    "why": "为什么这条最核心",
                    "implication": "对公司意味着什么",
                    "watch_signal": "接下来看什么信号"}}]}}"""
-    return run_json(runner, THREAD_FINDER, task, on_token)
+    def _require_candidates(data):
+        cands = data.get("candidates") if isinstance(data, dict) else None
+        if not isinstance(cands, list) or not cands:
+            raise ValueError("candidates 为空：必须至少提出 1 条候选主线，"
+                             "认输换线也要给出新线，不能只回应不给候选")
+        if not any(isinstance(c, dict) and str(c.get("line", "")).strip()
+                   for c in cands):
+            raise ValueError("candidates 里没有一条带 line 的候选主线")
+
+    return run_json(runner, THREAD_FINDER, task, on_token,
+                    validate=_require_candidates)
 
 
 def challenger_turn(runner, question, chunks, candidates, rounds,
