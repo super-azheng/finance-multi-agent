@@ -412,6 +412,8 @@ def extract_json(text: str) -> dict:
     text = (text or "").strip()
     if len(text) > 120_000:  # 修复算法对超长文本是平方级拷贝，防爆内存
         raise ValueError(f"模型输出异常过长（{len(text)} 字符），拒绝解析")
+    if not text:
+        raise ValueError("模型输出为空（0 字符），没有给出 JSON")
     candidates = _json_candidates(text)
     if not candidates:
         raise ValueError(f"模型输出中找不到 JSON: {text[:200]}")

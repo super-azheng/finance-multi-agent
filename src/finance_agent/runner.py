@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import os
 from dataclasses import dataclass
 from typing import Protocol
@@ -26,7 +27,17 @@ class Role:
 
 
 class RoleRunner(Protocol):
-    def run(self, role: Role, task: str, on_token=None) -> str: ...
+    def run(self, role: Role, task: str, on_token=None,
+            json_mode: bool = False) -> str: ...
+
+
+def _accepts_json_mode(fn) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "json_mode" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 class DirectRunner:
@@ -37,14 +48,18 @@ class DirectRunner:
         self.total_usage = {"input_tokens": 0, "output_tokens": 0,
                             "total_tokens": 0, "calls": 0}
 
-    def run(self, role: Role, task: str, on_token=None) -> str:
+    def run(self, role: Role, task: str, on_token=None,
+            json_mode: bool = False) -> str:
         if hasattr(self.model, "last_usage"):
             self.model.last_usage = None
         stream = getattr(self.model, "chat_stream", None)
         if on_token is not None and stream is not None:
-            text = stream(role.system_prompt, task, on_token)
+            kw = {"json_mode": json_mode} if _accepts_json_mode(stream) else {}
+            text = stream(role.system_prompt, task, on_token, **kw)
         else:
-            text = self.model.chat(role.system_prompt, task)
+            kw = ({"json_mode": json_mode}
+                  if _accepts_json_mode(self.model.chat) else {})
+            text = self.model.chat(role.system_prompt, task, **kw)
             if on_token is not None and text:
                 on_token(text)
         usage = getattr(self.model, "last_usage", None) or {}
@@ -58,7 +73,8 @@ class CrewAIRunner:
     def __init__(self, model: ChatModel) -> None:
         self.model = model
 
-    def run(self, role: Role, task: str, on_token=None) -> str:
+    def run(self, role: Role, task: str, on_token=None,
+            json_mode: bool = False) -> str:
         os.environ.setdefault("CREWAI_TELEMETRY_OPT_OUT", "true")
         from crewai import Agent, Crew, Process, Task
         from crewai.llms.base_llm import BaseLLM

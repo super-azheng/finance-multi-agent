@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+import inspect
 import json
+import sys
 
 from .evaluate import format_citation
 from .index import RetrievedChunk
@@ -467,22 +469,40 @@ def run_json(runner, role, task, on_token=None,
     - 耗尽抛 ValueError，带角色名与最后一次解析错误。
     """
     last_error: Exception | None = None
-    prompt = task
+    # 首试也明确 JSON 边界（配合 API json mode；推理型模型防空输出）
+    prompt = (task + "\n\n【输出格式】只输出一个 JSON 对象，"
+              "第一个字符必须是 {，最后一个字符必须是 }，"
+              "不要思考过程、解释或代码块。")
+    accepts_json = "json_mode" in inspect.signature(runner.run).parameters
     for attempt in range(1, max_attempts + 1):
+        kw = {"json_mode": True} if accepts_json else {}
         raw = runner.run(role, prompt,
-                         on_token if attempt == 1 else None)
+                         on_token if attempt == 1 else None, **kw)
         try:
+            if not (raw or "").strip():
+                raise ValueError("模型输出为空（0 字符），没有给出 JSON")
             data = extract_json(raw)
             if validate is not None:
                 validate(data)  # 结构合法但内容不合格（如空候选）也重试该步
             return data
         except ValueError as exc:
             last_error = exc
+            # 留诊断日志（角色/次数/长度/节选），下次不再无据可查
+            print(f"[run_json] {role.name} attempt {attempt}/{max_attempts} "
+                  f"failed: {exc}; raw_len={len(raw or '')} "
+                  f"raw_head={(raw or '')[:200]!r}",
+                  file=sys.stderr, flush=True)
+            empty = not (raw or "").strip()
             prompt = (
                 f"{task}\n\n【重要】你上一次的输出不合格，"
                 f"解析错误/不合格原因：{exc}\n上一次输出（节选）：\n"
                 f"{(raw or '')[:1500]}\n"
-                "请重新完成上面的任务，只输出一个合法的 JSON 对象："
+                + ("上一次你什么都没输出。这次不要长篇思考，"
+                   "直接输出 JSON，内容从简：每字段一两句、"
+                   "候选最多 2 条、每条数字最多 4 个，先把 JSON "
+                   "完整输出出来比挖得深更重要。\n" if empty else "")
+                + "请重新完成上面的任务，只输出一个合法的 JSON 对象，"
+                "第一个字符必须是 {，最后一个字符必须是 }："
                 "不要代码块、不要任何解释文字；结构符号只用英文 "
                 ': , { } [ ]，不要用中文标点；字符串里的双引号必须'
                 '转义为 \\" 或改用中文引号「」；不要尾逗号。'
