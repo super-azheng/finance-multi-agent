@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from finance_agent.data import Evidence
 from finance_agent.index import PageIndex
 from finance_agent.pipeline import FinanceStoryPipeline
-from finance_agent.roles import SIMPLE_LAY, VIRAL_WRITER
+from finance_agent.roles import CHALLENGER, SIMPLE_LAY, THREAD_FINDER, VIRAL_WRITER
 from finance_agent.runner import DirectRunner
 
 CANDIDATES = {"response": "我坚持。", "candidates": [
@@ -65,7 +65,17 @@ def test_both_loops_stop_at_max_rounds():
 
 def test_writer_and_lay_personas():
     assert "钩子" in VIRAL_WRITER.system_prompt
-    assert "150字" in VIRAL_WRITER.system_prompt
-    assert "最多3个数字" in VIRAL_WRITER.system_prompt
+    assert "300-400字" in VIRAL_WRITER.system_prompt
+    assert "最多6个数字" in VIRAL_WRITER.system_prompt
+    assert "因果链" in VIRAL_WRITER.system_prompt
+    # 小白理解能力保持不变
     assert "刚会说话" in SIMPLE_LAY.system_prompt
     assert "智商特别低" in SIMPLE_LAY.system_prompt
+
+
+def test_finder_and_challenger_dig_deep():
+    # 找线要挖完整因果链，挑战者只停留在表面不认可、逼挖深
+    assert "因果链" in THREAD_FINDER.system_prompt
+    assert "证据链" in THREAD_FINDER.system_prompt
+    assert "表面现象" in CHALLENGER.system_prompt
+    assert "挖深" in CHALLENGER.system_prompt

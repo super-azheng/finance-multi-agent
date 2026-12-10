@@ -13,7 +13,8 @@ import re
 
 from .evaluate import extract_numbers
 from .index import RetrievedChunk
-from .schemas import STORY_MAX_CHARS, STORY_MAX_NUMBERS, ProfessionalBrief, Story, VerificationResult
+from .schemas import (STORY_MAX_CHARS, STORY_MAX_NUMBERS, STORY_MIN_CHARS,
+                      ProfessionalBrief, Story, VerificationResult)
 
 _CITATION_SPAN_RE = re.compile(r"\[[^\[\]]+?\s+p\.\d+\]")
 
@@ -60,14 +61,16 @@ def verify_story(
         checked.append(str(num))
         if not any(_close(num, e) for e in evidence):
             mismatches.append(f"数字 {num:g} 在证据中找不到出处")
-    # 形式硬约束：一条主线、短、无标题无列表（引用不计字数）
+    # 形式硬约束：一条主线挖深讲透、约300-400字、无标题无列表（引用不计字数）
     text = _CITATION_SPAN_RE.sub("", story.markdown).strip()
+    if len(text) < STORY_MIN_CHARS:
+        mismatches.append(f"全文 {len(text)} 字，少于 {STORY_MIN_CHARS} 字下限，内容不够，把主线因果链讲透")
     if len(text) > STORY_MAX_CHARS:
         mismatches.append(f"全文 {len(text)} 字，超过 {STORY_MAX_CHARS} 字上限，只留一条主线")
     if len(checked) > STORY_MAX_NUMBERS:
         mismatches.append(f"用了 {len(checked)} 个数字，超过 {STORY_MAX_NUMBERS} 个上限，只留主线上的数字")
     if re.search(r"(?m)^\s*(#{1,6}\s|[-*+]\s|\d+[.、]\s)", text):
-        mismatches.append("不要标题和列表，一段话讲完")
+        mismatches.append("不要标题和列表，沿主线讲完")
     return VerificationResult(
         passed=not mismatches, mismatches=mismatches, checked_numbers=checked
     )

@@ -2,11 +2,13 @@
 
 1. 找线 agent ↔ 挑战者 agent 不断交互：找线读年报证据提出候选主线，
    挑战者逐条攻击（删掉还成立吗/真反常还是表面热闹/数字撑得住吗/
-   有没有更核心的线被漏掉），找线回应/修正/换线；挑战者认可只剩
+   有没有更核心的线被漏掉/挖得够不够深：因果链完整吗、证据链够吗），
+   找线回应/修正/换线，把单一主线挖深；挑战者认可只剩
    最有价值的一条为止，最多 5 轮。
 2. 爆款写手 agent ↔ 小白 agent 交流：写手只拿到最终主线+支撑数字
    （上下文无其他数字，防编造），写爆款文体（钩子开头、短句口语、
-   ≤150字）；小白智商特别低、刚会说话，只能最笨的话复述或说听不懂。
+   约300-400字、最多6个数字）；小白智商特别低、刚会说话，
+   只能最笨的话复述或说听不懂。
    写手根据反应改写，直到写手判断小白懂得七七八八为止，最多 5 轮。
 
 不要核查 agent（az 明确去掉）：数字准确性靠写手上下文只有主线数字，
@@ -28,7 +30,8 @@ from .index import PageIndex
 from .roles import (analyst_search_queries, challenger_turn, finder_turn,
                     lay_react, writer_draft, writer_judge)
 from .runner import RoleRunner
-from .schemas import (STORY_MAX_CHARS, STORY_MAX_NUMBERS, CandidateThread,
+from .schemas import (STORY_MAX_CHARS, STORY_MAX_NUMBERS, STORY_MIN_CHARS,
+                      CandidateThread,
                       PipelineResult, Story, ThreadRound, UserProfile,
                       WriterRound)
 
@@ -258,7 +261,7 @@ class FinanceStoryPipeline:
             ratio = float(judged.get("understood_ratio") or 0)
             judgement = str(judged.get("judgement", ""))
             rewrite = str(judged.get("rewrite", "")).strip()
-            form_ok = (len(draft) <= STORY_MAX_CHARS
+            form_ok = (STORY_MIN_CHARS <= len(draft) <= STORY_MAX_CHARS
                        and count_numbers(draft) <= STORY_MAX_NUMBERS)
             done = bool(judged.get("done")) and ratio >= 0.7 and form_ok
             emit("stage_done", "writer_judge", round=round_no,

@@ -74,9 +74,11 @@ class LaySummary(BaseModel):
     still_unclear: list[str] = []
 
 
-# 最终回复硬约束（az 定）：一条核心主线讲透，短到普通人愿意看完。
-STORY_MAX_CHARS = 150
-STORY_MAX_NUMBERS = 3
+# 最终回复硬约束（az 定）：一条核心主线挖深讲透，约 300-400 字。
+# 下限防写手又写得太短内容不够，上限防啰嗦。
+STORY_MIN_CHARS = 250
+STORY_MAX_CHARS = 400
+STORY_MAX_NUMBERS = 6
 
 
 class Story(BaseModel):
@@ -113,11 +115,20 @@ class ThreadNumber(BaseModel):
 
 
 class CandidateThread(BaseModel):
-    """一条候选主线：一句话 + 最多 3 个支撑数字 + 为什么最核心。"""
+    """一条候选主线：不只一句话结论，要挖深到完整因果链。
+
+    line 是主线本身；cause 是为什么会这样（因果链）；numbers 是
+    证据链（最多 6 个互相支撑的数字/事实）；implication 是对公司
+    意味着什么；watch_signal 是接下来看什么信号。旧数据只有
+    line/numbers/why 也能读（新字段默认空）。
+    """
 
     line: str
     numbers: list[ThreadNumber] = []
     why: str = ""
+    cause: str = ""  # 为什么会这样：完整因果链，不是表面现象
+    implication: str = ""  # 对公司意味着什么
+    watch_signal: str = ""  # 接下来看什么信号
 
 
 class ThreadRound(BaseModel):

@@ -28,12 +28,15 @@ CANDIDATES = {
     "response": "",
     "candidates": [
         {"line": "卖得多，赚得也厚：营收 23.6 billion，毛利率 45%",
+         "cause": "产品有竞争力，客人愿意多掏钱，成本没吃掉利润",
          "numbers": [
              {"label": "营收", "value": "23.6 billion",
               "citation": {"doc_name": "AMD_2022_10K", "page_num": 12}},
              {"label": "毛利率", "value": "45%",
               "citation": {"doc_name": "AMD_2022_10K", "page_num": 12}}],
-         "why": "增长和赚钱本事都在"},
+         "why": "增长和赚钱本事都在",
+         "implication": "增长有质量，不是靠降价换销量",
+         "watch_signal": "毛利率会不会变薄"},
         {"line": "只是卖得多而已",
          "numbers": [{"label": "营收", "value": "23.6 billion",
                       "citation": {"doc_name": "AMD_2022_10K", "page_num": 12}}],
@@ -42,9 +45,14 @@ CANDIDATES = {
 }
 
 FINAL_THREAD = CANDIDATES["candidates"][0]
-GOOD_STORY = ("卖了 23.6 billion 的东西，还越卖越赚？核心就一条："
-              "卖 100 块能毛赚 45 块，赚钱的本事还在。"
-              "接下来只看毛赚的钱会不会变少——不变少，增长就是真的。")
+GOOD_STORY = ("卖了 23.6 billion 的东西，还越卖越赚？这家公司今年最值得看的，"
+              "不是卖得多，而是卖得厚。说白了，每卖 100 块的东西，光毛利就能留下 45 块，"
+              "这说明它卖的不是便宜货，客人愿意为它的东西多掏钱，成本也没有把利润吃掉。"
+              "为什么这条最重要？因为光卖得多不算本事，降价也能卖多；卖得多还卖得厚，"
+              "才说明产品本身有竞争力，赚的钱不是靠一时运气。对公司来说，这意味着后面"
+              "只要守住这个赚钱的本事，增长就是有质量的；要是哪天毛利变薄了，哪怕卖得"
+              "再多，也可能是在拿利润换销量。接下来就看一个信号：毛赚的钱会不会变少——"
+              "不变少，这条线就还成立；变少了，就要重新想想它到底靠什么赚钱。")
 BAD_STORY = GOOD_STORY.replace("23.6", "99.9")
 
 
@@ -114,11 +122,15 @@ def test_pipeline_two_dialogue_loops(tmp_path):
     assert result.thread_stop_reason == "accepted"
     assert result.final_thread is not None
     assert "毛利率" in result.final_thread.line
+    # 主线挖深字段齐全：因果链/意味着什么/看什么信号
+    assert result.final_thread.cause
+    assert result.final_thread.implication
+    assert result.final_thread.watch_signal
     assert len(result.writer_rounds) == 2
     assert result.writer_stop_reason == "understood"
     assert result.writer_rounds[-1].understood_ratio == 0.8
     assert result.story.markdown == GOOD_STORY
-    assert len(result.story.markdown) <= 150
+    assert 250 <= len(result.story.markdown) <= 400
     # 写手上下文只有主线数字，没有证据原文
     assert "fiscal 2022" not in model.writer_prompts[0]
     assert (tmp_path / "pipeline.json").exists()
