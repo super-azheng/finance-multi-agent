@@ -47,12 +47,25 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+MAX_PAGES = 800          # 年报一般 <500 页；防异常 PDF 把内存撑爆
+MAX_TOTAL_CHARS = 1_500_000  # 正常年报提取文本约 20-40 万字
+
+
 def extract_pages(pdf_bytes: bytes) -> list[str]:
     logging.getLogger("pypdf").setLevel(logging.ERROR)
     from pypdf import PdfReader
 
     reader = PdfReader(io.BytesIO(pdf_bytes))
-    return [(p.extract_text() or "") for p in reader.pages]
+    pages: list[str] = []
+    total = 0
+    for page in reader.pages[:MAX_PAGES]:
+        text = page.extract_text() or ""
+        total += len(text)
+        if total > MAX_TOTAL_CHARS:
+            pages.append(text[: MAX_TOTAL_CHARS - (total - len(text))])
+            break
+        pages.append(text)
+    return pages
 
 
 @dataclass

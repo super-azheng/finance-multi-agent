@@ -410,6 +410,8 @@ def extract_json(text: str) -> dict:
     ValueError（调用方据此把错误回喂模型重试该步）。
     """
     text = (text or "").strip()
+    if len(text) > 120_000:  # 修复算法对超长文本是平方级拷贝，防爆内存
+        raise ValueError(f"模型输出异常过长（{len(text)} 字符），拒绝解析")
     candidates = _json_candidates(text)
     if not candidates:
         raise ValueError(f"模型输出中找不到 JSON: {text[:200]}")

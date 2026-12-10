@@ -10,6 +10,12 @@ from __future__ import annotations
 import os
 from typing import Protocol
 
+# 内存护栏（2026-12-10 OOM 教训：云主机仅 1.9GB）：单次模型输出
+# 必须有硬上限。正常角色输出（JSON 主线/400 字短文）远小于此；
+# 模型一旦复读/失控生成，无上限流式累积会把进程撑到 GB 级被 OOM kill。
+MAX_TOKENS = 4000
+MAX_OUTPUT_CHARS = 60_000
+
 
 class ChatModel(Protocol):
     def chat(self, system: str, user: str) -> str: ...
@@ -48,13 +54,14 @@ class OpenAICompatibleModel:
                     {"role": "user", "content": user},
                 ],
                 "temperature": 0,
+                "max_tokens": MAX_TOKENS,
             },
             timeout=self.timeout,
         )
         resp.raise_for_status()
         data = resp.json()
         self.last_usage = _usage(data.get("usage"))
-        return data["choices"][0]["message"]["content"]
+        return (data["choices"][0]["message"]["content"] or "")[:MAX_OUTPUT_CHARS]
 
 
     def chat_stream(self, system: str, user: str, on_token=None) -> str:
@@ -63,6 +70,7 @@ class OpenAICompatibleModel:
         import json as _json
 
         parts: list[str] = []
+        total_chars = 0
         with httpx.stream(
             "POST",
             f"{self.base_url}/chat/completions",
@@ -74,6 +82,7 @@ class OpenAICompatibleModel:
                     {"role": "user", "content": user},
                 ],
                 "temperature": 0,
+                "max_tokens": MAX_TOKENS,
                 "stream": True,
                 "stream_options": {"include_usage": True},
             },
@@ -95,6 +104,11 @@ class OpenAICompatibleModel:
                 choices = chunk.get("choices") or []
                 delta = choices[0]["delta"].get("content") or "" if choices else ""
                 if delta:
+                    total_chars += len(delta)
+                    if total_chars > MAX_OUTPUT_CHARS:
+                        raise RuntimeError(
+                            "模型输出异常过长，已中断这一步（防内存溢出），"
+                            "请重试")
                     parts.append(delta)
                     if on_token:
                         on_token(delta)

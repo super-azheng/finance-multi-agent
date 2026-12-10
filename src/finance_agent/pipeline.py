@@ -167,7 +167,7 @@ class FinanceStoryPipeline:
                     emit("search", "thread_finder", query=q,
                          error=str(exc), results=[])
                     continue
-                web_results += results
+                web_results = (web_results + results)[:9]  # 上限防膨胀
                 emit("search", "thread_finder", query=q, results=[
                     {"title": r.get("title", ""), "url": r.get("url", "")}
                     for r in results])

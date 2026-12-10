@@ -21,6 +21,7 @@ FINANCE_DATA_DIR（默认仓库 data/），端口 FINANCE_PORT（默认 8770）�
 from __future__ import annotations
 
 import base64
+import gc
 import hashlib
 import json
 import os
@@ -28,6 +29,7 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -45,9 +47,28 @@ COMPANY_NAMES = {
 DEFAULT_QUESTION = "帮我理解这家公司的表现"
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024  # 30MB，年报 PDF 一般远小于此
 
-_tasks: dict[str, dict] = {}
+# ---- 内存护栏（2026-12-10 OOM 教训：云主机仅 1.9GB，进程曾涨到
+# 1.5GB 被内核杀掉）----
+# 根因组合：模型输出无上限 + token 事件逐 delta 全量驻留 + 任务/索引
+# 缓存永不清理 + 任务可并发。以下上限与 llm.MAX_TOKENS 一起兜底。
+MAX_INDEX_CACHE = 2      # 索引 LRU：最多驻留 2 份年报索引
+MAX_FINISHED_TASKS = 5   # 已结束任务最多保留 5 个（含结果/事件）
+MAX_EVENTS_PER_TASK = 4000  # 单任务事件上限，超了丢最旧 token 事件
+
+_tasks: "OrderedDict[str, dict]" = OrderedDict()
 _lock = threading.Lock()
-_index_cache: dict[str, object] = {}
+_index_cache: "OrderedDict[str, object]" = OrderedDict()
+_running_task_id: str | None = None  # 串行化：同时只跑一个分析任务
+
+
+def _rss_mb() -> int | None:
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
 
 
 def list_companies() -> list[dict]:
@@ -143,31 +164,89 @@ def save_upload(filename: str, data: bytes) -> dict:
                         "filename": Path(filename or "").name,
                         "sha256": digest, "pages": len(pages)},
                        ensure_ascii=False), encoding="utf-8")
+    page_count = len(pages)
+    del pages, data  # 上传的 PDF 字节/全文及时释放
+    gc.collect()
     return {"code": code, "name": name, "year": year, "uploaded": True,
-            "pages": len(pages)}
+            "pages": page_count}
 
+
+
+def _build_index(code: str, year: int):
+    from .ashare_index import AShareIndex
+    from .storage import report_key
+
+    pdf = DATA_DIR / "ashare" / "reports" / report_key(code, year, "annual")
+    if not pdf.exists():
+        raise FileNotFoundError(
+            f"本地没有 {code} {year} 年报，先下载: "
+            f"python scripts/ashare.py download --codes {code} --year {year}")
+    return AShareIndex.from_pdf(f"{code}_{year}_annual", pdf)
 
 
 def _get_index(code: str, year: int):
+    """索引 LRU 缓存：最多驻留 MAX_INDEX_CACHE 份，淘汰最旧并回收。"""
     key = f"{code}_{year}"
     with _lock:
-        if key not in _index_cache:
-            from .ashare_index import AShareIndex
-            from .storage import report_key
-
-            pdf = DATA_DIR / "ashare" / "reports" / report_key(code, year, "annual")
-            if not pdf.exists():
-                raise FileNotFoundError(
-                    f"本地没有 {code} {year} 年报，先下载: "
-                    f"python scripts/ashare.py download --codes {code} --year {year}")
-            _index_cache[key] = AShareIndex.from_pdf(f"{code}_{year}_annual", pdf)
-        return _index_cache[key]
+        cached = _index_cache.get(key)
+        if cached is not None:
+            _index_cache.move_to_end(key)
+            return cached
+    index = _build_index(code, year)  # 建索引不持锁，避免堵事件轮询
+    with _lock:
+        _index_cache[key] = index
+        _index_cache.move_to_end(key)
+        while len(_index_cache) > MAX_INDEX_CACHE:
+            _index_cache.popitem(last=False)
+    gc.collect()
+    return index
 
 
 def _emit(task: dict, event: dict) -> None:
     with _lock:
-        event = {"seq": len(task["events"]) + 1, "ts": time.time(), **event}
+        task["next_seq"] = task.get("next_seq", 0) + 1
+        event = {"seq": task["next_seq"], "ts": time.time(), **event}
         task["events"].append(event)
+        # 事件上限：token delta 是大头，超限丢最旧 token 事件
+        # （stage_done 带完整产出，丢 token 不丢结果；seq 不回退）
+        if len(task["events"]) > MAX_EVENTS_PER_TASK:
+            kept, dropped = [], 0
+            excess = len(task["events"]) - MAX_EVENTS_PER_TASK
+            for e in task["events"]:
+                if dropped < excess and e.get("type") == "token":
+                    dropped += 1
+                    continue
+                kept.append(e)
+            task["events"] = kept
+
+
+def _compact_task(task: dict) -> None:
+    """任务结束：丢掉全部 token 事件（结果在 task_done/partial 里），
+    只留阶段事件，长期驻留体积降到 KB 级。"""
+    with _lock:
+        task["events"] = [e for e in task["events"]
+                          if e.get("type") != "token"]
+
+
+def _evict_finished_tasks() -> None:
+    with _lock:
+        finished = [tid for tid, tk in _tasks.items()
+                    if tk.get("status") in ("done", "error")]
+        for tid in finished[:-MAX_FINISHED_TASKS] if len(finished) > MAX_FINISHED_TASKS else []:
+            del _tasks[tid]
+
+
+def _finish_task(task_id: str) -> None:
+    """任务收尾：释放串行锁、压缩事件、淘汰旧任务、回收内存。"""
+    global _running_task_id
+    task = _tasks.get(task_id)
+    if task is not None:
+        _compact_task(task)
+    with _lock:
+        if _running_task_id == task_id:
+            _running_task_id = None
+    _evict_finished_tasks()
+    gc.collect()
 
 
 def _run_task(task_id: str, body: dict) -> None:
@@ -215,6 +294,9 @@ def _run_task(task_id: str, body: dict) -> None:
                      "result": result.model_dump(mode="json")})
     except Exception as exc:  # noqa: BLE001 - 错误回给前端展示
         _fail_task(task, exc)
+    finally:
+        body.pop("api_key", None)  # key 用完即清，不随任务驻留
+        _finish_task(task_id)
 
 
 def _fail_task(task: dict, exc: Exception) -> None:
@@ -251,7 +333,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         if url.path == "/health":
-            return self._send(200, {"ok": True, "companies": len(list_companies())})
+            return self._send(200, {"ok": True, "companies": len(list_companies()),
+                                        "rss_mb": _rss_mb()})
         if not self._authed():
             return self._send(401, {"error": "unauthorized"})
         if url.path == "/companies":
@@ -294,8 +377,16 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._send(400, {"error": str(exc)})
             return self._send(201, info)
-        task_id = uuid.uuid4().hex[:16]
-        _tasks[task_id] = {"status": "running", "events": []}
+        global _running_task_id
+        with _lock:
+            if _running_task_id is not None:
+                return self._send(409, {
+                    "error": "已有分析任务在跑，等它完成后再开始"
+                             "（同时只跑一个，避免把服务器内存撑爆）"})
+            task_id = uuid.uuid4().hex[:16]
+            _running_task_id = task_id
+            _tasks[task_id] = {"status": "running", "events": [],
+                               "next_seq": 0}
         threading.Thread(target=_run_task, args=(task_id, body),
                          daemon=True).start()
         return self._send(202, {"task_id": task_id})
