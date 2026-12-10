@@ -74,15 +74,17 @@ class LaySummary(BaseModel):
     still_unclear: list[str] = []
 
 
-# 讲故事 Agent 的固定结构：标题写死，完整性可自动校验
-STORY_SECTIONS = ["一句话结论", "发生了什么", "为什么会这样", "为什么重要", "风险", "下季度关注点"]
+# 最终回复硬约束（az 定）：一条核心主线讲透，短到普通人愿意看完。
+STORY_MAX_CHARS = 150
+STORY_MAX_NUMBERS = 3
 
 
 class Story(BaseModel):
     markdown: str
 
     def missing_sections(self) -> list[str]:
-        return [s for s in STORY_SECTIONS if s not in self.markdown]
+        # 旧分层结构已废弃，保留方法兼容既有调用方。
+        return []
 
 
 class VerificationResult(BaseModel):

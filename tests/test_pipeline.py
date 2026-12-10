@@ -53,18 +53,7 @@ ANSWERS = {
     ]
 }
 
-GOOD_STORY = """## 一句话结论
-AMD 2022 年营收 23.6 billion，生意在变大 [AMD_2022_10K p.12]。
-## 发生了什么
-营收增长，毛利率 45% [AMD_2022_10K p.12]。
-## 为什么会这样
-生意变大，成本控制住。
-## 为什么重要
-毛利率 45% 说明卖 100 块毛赚 45 块。
-## 风险
-增长能否持续不确定。
-## 下季度关注点
-看营收和毛利率是否保持。"""
+GOOD_STORY = "AMD 今年卖了 23.6 billion 的东西，生意在变大。核心就一条：卖 100 块能毛赚 45 块，赚钱的本事还在。接下来只看毛赚的钱会不会变少——不变少，增长就是真的。"
 
 BAD_STORY = GOOD_STORY.replace("23.6", "99.9")
 
@@ -131,15 +120,19 @@ def test_pipeline_full_flow_with_rewrite(tmp_path):
     assert (tmp_path / "story.md").exists()
 
 
-def test_verify_catches_wrong_number_and_missing_section():
+def test_verify_catches_wrong_number_and_form_violations():
     brief = ProfessionalBrief.model_validate(BRIEF)
     chunks = make_index().retrieve("AMD revenue")
     assert verify_story(Story(markdown=GOOD_STORY), brief, chunks).passed
     bad = verify_story(Story(markdown=BAD_STORY), brief, chunks)
     assert not bad.passed and any("99.9" in m for m in bad.mismatches)
-    incomplete = verify_story(Story(markdown="## 一句话结论\n营收 23.6"), brief, chunks)
-    assert not incomplete.passed
-    assert any("风险" in m for m in incomplete.mismatches)
+    headed = verify_story(Story(markdown="## 结论\n营收 23.6"), brief, chunks)
+    assert not headed.passed and any("标题" in m for m in headed.mismatches)
+    long = verify_story(Story(markdown="营收 23.6。" + "很长" * 100), brief, chunks)
+    assert not long.passed and any("150" in m for m in long.mismatches)
+    many = verify_story(
+        Story(markdown="营收 23.6，毛利率 45%，还有 23.6 和 45%。"), brief, chunks)
+    assert not many.passed and any("数字" in m for m in many.mismatches)
 
 
 def test_comprehension_quiz_scoring():

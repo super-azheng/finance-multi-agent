@@ -15,18 +15,7 @@ BRIEF = {"summary": "收入增长仍亏损", "points": [
     {"category": "key_number", "claim": "收入 3.79 亿元",
      "value": "379,371,427.41",
      "citation": {"doc_name": "003032_2025_annual", "page_num": 71}}]}
-STORY = """## 一句话结论
-收入 3.79 亿元 [003032_2025_annual p.71]，但还亏钱。
-## 发生了什么
-卖的东西变多了。
-## 为什么会这样
-花钱的地方也变多了。
-## 为什么重要
-赚的钱还不够花。
-## 风险
-可能继续亏。
-## 下季度关注点
-看还亏不亏。"""
+STORY = "收入涨到 3.79 亿元，却还亏钱。核心就一条：赚的钱还不够花。接下来只看还亏不亏——不亏了，生意才算站稳。"
 
 
 def _index():
@@ -93,7 +82,8 @@ def test_dialogue_stops_at_max_rounds_then_summary():
     assert result.story.missing_sections() == []
 
 
-def test_storyteller_audience_is_grade_seven():
-    assert "小学六年级" in STORYTELLER.system_prompt
-    assert "初一" in STORYTELLER.system_prompt
-    assert "每层一段" in STORYTELLER.system_prompt
+def test_storyteller_one_thread_short():
+    assert "一条最核心的主线" in STORYTELLER.system_prompt
+    assert "150字" in STORYTELLER.system_prompt
+    assert "最多3个数字" in STORYTELLER.system_prompt
+    assert "不分标题" in STORYTELLER.system_prompt
