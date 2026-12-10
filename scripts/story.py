@@ -7,7 +7,7 @@
   python scripts/story.py --ashare 601398 --year 2025 --question "2025年利润为什么增长？"
 
 模型配置走环境变量 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL。
-中间产物（要点/问答/核查）落盘 results/story/ 便于调试。
+中间产物（主线交锋/写手小白对话）落盘 results/story/ 便于调试。
 """
 import argparse
 import sys
@@ -66,13 +66,10 @@ def main() -> int:
     query = f"{args.company} {args.question}".strip()
     result = pipeline.run(query, artifacts_dir=args.out)
     print(result.story.markdown)
-    print(
-        f"\n---\n核查：{'通过' if result.verification.passed else '未通过 ' + str(result.verification.mismatches)}"
-        f"（重写 {result.rewrite_count} 次，问答 {len(result.qa_rounds)} 轮）"
-        f"\n中间产物：{args.out}/pipeline.json",
-        file=sys.stderr,
-    )
-    return 0 if result.verification.passed else 1
+    print(f"
+---
+主线：{result.final_thread.line if result.final_thread else '' }")
+    return 0
 
 
 if __name__ == "__main__":

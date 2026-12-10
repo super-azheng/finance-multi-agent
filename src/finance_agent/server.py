@@ -1,7 +1,7 @@
 """财报多 Agent HTTP 服务：异步任务 + 增量事件流，供前端实时视图。
 
 - POST /tasks {code, year, question, endpoint, model, api_key, known, unknown}
-  -> {task_id}；后台线程跑五步流水线，模型配置只在内存用，
+  -> {task_id}；后台线程跑两组对话循环流水线（找线↔挑战者、爆款写手↔小白），模型配置只在内存用，
   不落盘、不进日志、不回显。
 - GET /tasks/{id}/events?after=N -> {status, events:[{seq,ts,type,stage,...}]}
   事件 type: task_start/stage_start/token/stage_done/task_done/task_error。

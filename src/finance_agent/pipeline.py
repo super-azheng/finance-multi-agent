@@ -1,34 +1,39 @@
-"""流水线编排。
+"""流水线编排（az 定版重构）：两组对话循环，一条主线讲透。
 
-1. 专业 Agent 读证据出结构化要点（核心要点）
-2. 非专业↔专业对话循环（最多 5 轮）：非专业先复述理解再提问，
-   专业判定理解对错、提异议、回答，并判定核心要点是否搞清；
-   搞清即停，到上限也停
-3. 非专业口述总结自己的理解
-4. 讲故事 Agent 根据口述总结编故事（受众初一学生，分层标题）
-5. 工具核查数字与证据一致性，不通过带反馈打回重写（最多 2 轮）
+1. 找线 agent ↔ 挑战者 agent 不断交互：找线读年报证据提出候选主线，
+   挑战者逐条攻击（删掉还成立吗/真反常还是表面热闹/数字撑得住吗/
+   有没有更核心的线被漏掉），找线回应/修正/换线；挑战者认可只剩
+   最有价值的一条为止，最多 5 轮。
+2. 爆款写手 agent ↔ 小白 agent 交流：写手只拿到最终主线+支撑数字
+   （上下文无其他数字，防编造），写爆款文体（钩子开头、短句口语、
+   ≤150字）；小白智商特别低、刚会说话，只能最笨的话复述或说听不懂。
+   写手根据反应改写，直到写手判断小白懂得七七八八为止，最多 5 轮。
 
-循环控制在这里而不是 CrewAI process 里：条件回边是确定性逻辑，
-不该交给模型决定；角色执行本身可走 CrewAI（见 runner.py）。
+不要核查 agent（az 明确去掉）：数字准确性靠写手上下文只有主线数字，
+外加确定性的形式检查（字数/数字个数）不让写手提前收尾。
 
-on_event 回调（前端实时视图用）：事件 dict 含 type/stage，
-type ∈ stage_start/token/stage_done；token 带 delta，
-stage_done 带该阶段结构化产出 output。阶段 id：
-retrieve/brief/dialogue_lay/dialogue_pro/lay_summary/story/verify（对话带 round，
-故事重写带 attempt）。
+on_event 事件：type ∈ stage_start/token/stage_done/search，
+stage ∈ retrieve/thread_finder/challenger/writer/lay/writer_judge
+（对话阶段带 round），stage_done 带 output 与 usage。
 """
 from __future__ import annotations
 
-import json
+import re
 from pathlib import Path
 
 from .index import PageIndex
-from .roles import (analyst_search_queries, lay_summarize, lay_turn,
-                    professional_brief, professional_dialogue_reply,
-                    tell_story)
+from .roles import (analyst_search_queries, challenger_turn, finder_turn,
+                    lay_react, writer_draft, writer_judge)
 from .runner import RoleRunner
-from .schemas import DialogueRound, PipelineResult, UserProfile
-from .verify import verify_story
+from .schemas import (STORY_MAX_CHARS, STORY_MAX_NUMBERS, CandidateThread,
+                      PipelineResult, Story, ThreadRound, UserProfile,
+                      WriterRound)
+
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+
+
+def count_numbers(text: str) -> int:
+    return len(_NUMBER_RE.findall(text or ""))
 
 
 class FinanceStoryPipeline:
@@ -38,16 +43,17 @@ class FinanceStoryPipeline:
         runner: RoleRunner,
         profile: UserProfile | None = None,
         top_k: int = 8,
-        max_dialogue_rounds: int = 5,
-        max_rewrites: int = 2,
+        max_thread_rounds: int = 5,
+        max_writer_rounds: int = 5,
         searcher=None,
+        **_legacy_kwargs,  # 旧参数（max_dialogue_rounds 等）兼容忽略
     ) -> None:
         self.index = index
         self.runner = runner
         self.profile = profile or UserProfile()
         self.top_k = top_k
-        self.max_dialogue_rounds = max_dialogue_rounds
-        self.max_rewrites = max_rewrites
+        self.max_thread_rounds = max_thread_rounds
+        self.max_writer_rounds = max_writer_rounds
         self.searcher = searcher
 
     def run(self, question: str, artifacts_dir: str | Path | None = None,
@@ -83,122 +89,146 @@ class FinanceStoryPipeline:
                         "score": round(c.score, 3),
                         "preview": c.text[:160]} for c in chunks]})
 
-        emit("stage_start", "brief")
-        before = usage_snapshot()
+        # 联网搜索（找线 agent 自决，失败不阻断）
         web_results = []
         if self.searcher is not None:
+            before = usage_snapshot()
             queries = analyst_search_queries(self.runner, question, chunks)
+            stage_usage("thread_finder", before)
             for q in queries:
                 try:
                     results = self.searcher.search(q)
-                except Exception as exc:  # 搜索失败不阻断流水线
-                    emit("search", "brief", query=q, error=str(exc), results=[])
+                except Exception as exc:
+                    emit("search", "thread_finder", query=q,
+                         error=str(exc), results=[])
                     continue
                 web_results += results
-                emit("search", "brief", query=q, results=[
+                emit("search", "thread_finder", query=q, results=[
                     {"title": r.get("title", ""), "url": r.get("url", "")}
                     for r in results])
-        brief = professional_brief(self.runner, question, chunks,
-                                   on_token=token_cb("brief"),
-                                   web_results=web_results or None)
-        emit("stage_done", "brief", output=brief.model_dump(),
-             usage=stage_usage("brief", before))
 
-        dialogue: list[DialogueRound] = []
-        answered_so_far = []
-        stop_reason = "max_rounds"
-        for round_no in range(1, self.max_dialogue_rounds + 1):
-            emit("stage_start", "dialogue_lay", round=round_no)
+        # ---- 第一组：找线 ↔ 挑战者 ----
+        thread_rounds: list[ThreadRound] = []
+        final_thread: CandidateThread | None = None
+        thread_stop = "max_rounds"
+        for round_no in range(1, self.max_thread_rounds + 1):
+            emit("stage_start", "thread_finder", round=round_no)
             before = usage_snapshot()
-            understanding, questions, lay_understood = lay_turn(
-                self.runner, self.profile, brief, dialogue,
-                on_token=token_cb("dialogue_lay", round=round_no))
-            emit("stage_done", "dialogue_lay", round=round_no,
-                 output={"understanding": understanding,
-                         "questions": [q.model_dump(mode="json") for q in questions],
-                         "understood_core": lay_understood},
-                 usage=stage_usage("dialogue_lay", before))
-            emit("stage_start", "dialogue_pro", round=round_no)
+            found = finder_turn(
+                self.runner, question, chunks, thread_rounds,
+                on_token=token_cb("thread_finder", round=round_no),
+                web_results=web_results or None)
+            candidates = [CandidateThread.model_validate(c)
+                          for c in found.get("candidates", [])][:3]
+            finder_response = str(found.get("response", ""))
+            emit("stage_done", "thread_finder", round=round_no,
+                 output={"response": finder_response,
+                         "candidates": [c.model_dump(mode="json")
+                                        for c in candidates]},
+                 usage=stage_usage("thread_finder", before))
+
+            emit("stage_start", "challenger", round=round_no)
             before = usage_snapshot()
-            reply = professional_dialogue_reply(
-                self.runner, understanding, questions, brief, chunks,
-                on_token=token_cb("dialogue_pro", round=round_no))
-            emit("stage_done", "dialogue_pro", round=round_no,
-                 output={"verdict": reply["verdict"],
-                         "objections": reply["objections"],
-                         "answers": [a.model_dump(mode="json") for a in reply["answers"]],
-                         "core_points_covered": reply["core_points_covered"],
-                         "missing_core_points": reply["missing_core_points"]},
-                 usage=stage_usage("dialogue_pro", before))
-            dialogue.append(DialogueRound(
-                round=round_no, understanding=understanding, questions=questions,
-                verdict=reply["verdict"], objections=reply["objections"],
-                answers=reply["answers"],
-                core_points_covered=reply["core_points_covered"],
-                missing_core_points=reply["missing_core_points"]))
-            answered_so_far += reply["answers"]
-            # 终止判定：专业判定核心要点已搞清即停（专业是判定者，
-            # 非专业自评只作参考）；到最大轮数也停。
-            if reply["core_points_covered"]:
-                stop_reason = "understood"
+            verdict_data = challenger_turn(
+                self.runner, question, chunks, candidates, thread_rounds,
+                on_token=token_cb("challenger", round=round_no))
+            attacks = [str(a) for a in verdict_data.get("attacks", [])]
+            accepted = bool(verdict_data.get("accepted"))
+            verdict = str(verdict_data.get("verdict", ""))
+            proposed = verdict_data.get("final_thread")
+            emit("stage_done", "challenger", round=round_no,
+                 output={"attacks": attacks, "accepted": accepted,
+                         "verdict": verdict,
+                         "final_thread": proposed if accepted else None},
+                 usage=stage_usage("challenger", before))
+            thread_rounds.append(ThreadRound(
+                round=round_no, candidates=candidates,
+                finder_response=finder_response, attacks=attacks,
+                accepted=accepted, verdict=verdict))
+            if accepted and proposed:
+                final_thread = CandidateThread.model_validate(proposed)
+                thread_stop = "accepted"
                 break
+            if accepted and candidates:  # 认可但没给 final_thread：取首条
+                final_thread = candidates[0]
+                thread_stop = "accepted"
+                break
+        if final_thread is None:
+            # 到最大轮数仍未认可：用最后一轮首条候选兜底，不让任务失败
+            last = thread_rounds[-1].candidates if thread_rounds else []
+            if not last:
+                raise RuntimeError("找线 agent 未提出任何候选主线")
+            final_thread = last[0]
+        final_thread.numbers = final_thread.numbers[:STORY_MAX_NUMBERS]
 
-        emit("stage_start", "lay_summary")
-        before = usage_snapshot()
-        lay_summary = lay_summarize(self.runner, self.profile, brief, dialogue,
-                                    on_token=token_cb("lay_summary"))
-        emit("stage_done", "lay_summary", output=lay_summary.model_dump(),
-             usage=stage_usage("lay_summary", before))
+        # ---- 第二组：爆款写手 ↔ 小白 ----
+        writer_rounds: list[WriterRound] = []
+        writer_stop = "max_rounds"
+        draft = ""
+        for round_no in range(1, self.max_writer_rounds + 1):
+            if round_no == 1:
+                emit("stage_start", "writer", round=round_no)
+                before = usage_snapshot()
+                draft = writer_draft(
+                    self.runner, final_thread,
+                    on_token=token_cb("writer", round=round_no))
+                emit("stage_done", "writer", round=round_no,
+                     output={"draft": draft},
+                     usage=stage_usage("writer", before))
 
-        attempt = 1
-        emit("stage_start", "story", attempt=attempt)
-        before = usage_snapshot()
-        story = tell_story(self.runner, question, brief, answered_so_far,
-                           on_token=token_cb("story", attempt=attempt),
-                           lay_summary=lay_summary)
-        emit("stage_done", "story", attempt=attempt,
-             output={"markdown": story.markdown},
-             usage=stage_usage("story", before))
-        emit("stage_start", "verify", attempt=attempt)
-        verification = verify_story(story, brief, chunks)
-        emit("stage_done", "verify", attempt=attempt,
-             output=verification.model_dump())
-        rewrites = 0
-        while not verification.passed and rewrites < self.max_rewrites:
-            rewrites += 1
-            attempt += 1
-            emit("stage_start", "story", attempt=attempt,
-                 feedback="；".join(verification.mismatches))
+            emit("stage_start", "lay", round=round_no)
             before = usage_snapshot()
-            story = tell_story(
-                self.runner, question, brief, answered_so_far,
-                feedback="；".join(verification.mismatches),
-                on_token=token_cb("story", attempt=attempt),
-                lay_summary=lay_summary,
-            )
-            emit("stage_done", "story", attempt=attempt,
-                 output={"markdown": story.markdown},
-                 usage=stage_usage("story", before))
-            emit("stage_start", "verify", attempt=attempt)
-            verification = verify_story(story, brief, chunks)
-            emit("stage_done", "verify", attempt=attempt,
-                 output=verification.model_dump())
+            reaction = lay_react(
+                self.runner, draft, on_token=token_cb("lay", round=round_no))
+            emit("stage_done", "lay", round=round_no,
+                 output={"reaction": reaction},
+                 usage=stage_usage("lay", before))
 
+            emit("stage_start", "writer_judge", round=round_no)
+            before = usage_snapshot()
+            judged = writer_judge(
+                self.runner, final_thread, draft, reaction,
+                char_count=len(draft), number_count=count_numbers(draft),
+                on_token=token_cb("writer_judge", round=round_no))
+            ratio = float(judged.get("understood_ratio") or 0)
+            judgement = str(judged.get("judgement", ""))
+            rewrite = str(judged.get("rewrite", "")).strip()
+            form_ok = (len(draft) <= STORY_MAX_CHARS
+                       and count_numbers(draft) <= STORY_MAX_NUMBERS)
+            done = bool(judged.get("done")) and ratio >= 0.7 and form_ok
+            emit("stage_done", "writer_judge", round=round_no,
+                 output={"understood_ratio": ratio, "judgement": judgement,
+                         "done": done},
+                 usage=stage_usage("writer_judge", before))
+            writer_rounds.append(WriterRound(
+                round=round_no, draft=draft, lay_reaction=reaction,
+                writer_judgement=judgement, understood_ratio=ratio))
+            if done:
+                writer_stop = "understood"
+                break
+            if round_no < self.max_writer_rounds:
+                if not rewrite:
+                    break  # 写手没给改写稿，保留当前稿收尾
+                draft = rewrite
+                emit("stage_start", "writer", round=round_no + 1)
+                emit("token", "writer", round=round_no + 1, delta=draft)
+                emit("stage_done", "writer", round=round_no + 1,
+                     output={"draft": draft},
+                     usage=stage_usage("writer", usage_snapshot()))
+
+        story = Story(markdown=draft)
         total = usage_snapshot() or {"input_tokens": 0, "output_tokens": 0,
                                       "total_tokens": 0, "calls": 0}
         result = PipelineResult(
-            question=question, brief=brief,
-            qa_rounds=[d.answers for d in dialogue],
-            dialogue=dialogue, lay_summary=lay_summary,
-            dialogue_stop_reason=stop_reason,
-            story=story, verification=verification, rewrite_count=rewrites,
-            usage={**usage_by_stage, "total": total},
+            question=question, final_thread=final_thread,
+            thread_rounds=thread_rounds, thread_stop_reason=thread_stop,
+            writer_rounds=writer_rounds, writer_stop_reason=writer_stop,
+            story=story, usage={**usage_by_stage, "total": total},
         )
         if artifacts_dir:
             path = Path(artifacts_dir)
             path.mkdir(parents=True, exist_ok=True)
             (path / "pipeline.json").write_text(
-                result.model_dump_json(indent=2), encoding="utf-8"
-            )
+                result.model_dump_json(indent=2), encoding="utf-8")
             (path / "story.md").write_text(story.markdown, encoding="utf-8")
         return result

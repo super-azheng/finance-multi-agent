@@ -104,17 +104,61 @@ class UserProfile(BaseModel):
     unknown: list[str] = ["会计术语", "财报结构", "百分比背后的基数", "利润和现金的区别"]
 
 
+class ThreadNumber(BaseModel):
+    """支撑主线的一个数字：标签 + 人性化数值 + 出处（写手只能用这些）。"""
+
+    label: str = ""
+    value: str
+    citation: Citation | None = None
+
+
+class CandidateThread(BaseModel):
+    """一条候选主线：一句话 + 最多 3 个支撑数字 + 为什么最核心。"""
+
+    line: str
+    numbers: list[ThreadNumber] = []
+    why: str = ""
+
+
+class ThreadRound(BaseModel):
+    """找线↔挑战者一轮：候选主线 → 逐条攻击 → 是否认可只剩一条。"""
+
+    round: int
+    candidates: list[CandidateThread] = []
+    finder_response: str = ""  # 找线对上一轮攻击的回应/修正说明
+    attacks: list[str] = []
+    accepted: bool = False
+    verdict: str = ""
+
+
+class WriterRound(BaseModel):
+    """爆款写手↔小白一轮：稿子 → 小白反应 → 写手判断懂了几成。"""
+
+    round: int
+    draft: str
+    lay_reaction: str = ""
+    writer_judgement: str = ""
+    understood_ratio: float = 0.0  # 写手估计小白懂了几成（0~1）
+
+
 class PipelineResult(BaseModel):
     question: str
-    brief: ProfessionalBrief
-    qa_rounds: list[list[AnsweredQuestion]] = []  # 兼容旧字段，由 dialogue 派生
+    # 新管线产物
+    final_thread: CandidateThread | None = None
+    thread_rounds: list[ThreadRound] = []
+    thread_stop_reason: str = ""  # accepted | max_rounds
+    writer_rounds: list[WriterRound] = []
+    writer_stop_reason: str = ""  # understood | max_rounds
+    story: Story
+    usage: dict = {}  # 每阶段 token + total，见 pipeline
+    # 旧六阶段兼容字段（新管线不再产出，历史数据可读）
+    brief: ProfessionalBrief | None = None
+    qa_rounds: list[list[AnsweredQuestion]] = []
     dialogue: list[DialogueRound] = []
     lay_summary: LaySummary | None = None
-    dialogue_stop_reason: str = ""  # understood | max_rounds
-    story: Story
-    verification: VerificationResult
+    dialogue_stop_reason: str = ""
+    verification: VerificationResult | None = None
     rewrite_count: int = 0
-    usage: dict = {}  # 每阶段 token + total，见 pipeline
 
 
 def extract_json(text: str) -> dict:

@@ -13,6 +13,7 @@ from .index import RetrievedChunk
 from .runner import Role, RoleRunner
 from .schemas import (
     AnsweredQuestion,
+    CandidateThread,
     Citation,
     DialogueRound,
     LayQuestion,
@@ -106,7 +107,7 @@ def analyst_search_queries(
 {{"queries": ["搜索词1", "搜索词2"]}}
 最多 3 条；不需要就输出 {{"queries": []}}。"""
     try:
-        data = extract_json(runner.run(PROFESSIONAL, task))
+        data = extract_json(runner.run(THREAD_FINDER, task))
     except Exception:
         return []
     return [str(q) for q in data.get("queries", []) if str(q).strip()][:3]
@@ -369,3 +370,193 @@ def tell_story(
 以前的账收不回来，一次认亏7800万，赚的钱都填了旧窟窿。
 接下来只看这窟窿还变不变大——不变大就能扭亏，变大就没戏。」"""
     return Story(markdown=runner.run(STORYTELLER, task, on_token).strip())
+
+
+# ---------------------------------------------------------------------------
+# 新管线四角色（az 定版）：找线 ↔ 挑战者，爆款写手 ↔ 低智商小白。
+# 不要核查 agent：写手上下文只有最终主线 + 支撑数字，源头防编造。
+# ---------------------------------------------------------------------------
+
+THREAD_FINDER = Role(
+    name="找线分析师",
+    goal="从年报里找出最有价值的一条核心主线：一句话讲清这家公司今年的命运",
+    backstory="十年投研，只信年报数字，每个数字带出处",
+    system_prompt=(
+        "你是找线分析师。你的工作不是全面分析，而是找线：这家公司今年"
+        "最核心、最反常、最能解释它命运的那一条线。"
+        "数字只能依据提供的证据片段，每个数字带 [DOC_NAME p.PAGE] 引用，"
+        "证据里没有的不要编造。联网搜索结果只能作背景，数字以年报为准。"
+        "你会和挑战者来回交锋：他攻击你的线，你要么用证据守住，"
+        "要么认输换一条更好的线，不要嘴硬，不要重复被击穿的线。"
+    ),
+)
+
+CHALLENGER = Role(
+    name="挑战者",
+    goal="逐条攻击候选主线，淘汰到只剩最有价值的一条",
+    backstory="专挑刺的投研老手，见过太多表面热闹掩盖真问题",
+    system_prompt=(
+        "你是挑战者，专门攻击找线分析师提出的候选主线。"
+        "每条线都要过四关：删掉这条，这家公司今年的故事还成立吗？"
+        "是真反常，还是表面热闹？支撑数字在证据里撑得住吗？"
+        "有没有更核心的线被漏掉了？"
+        "你的目标不是全盘否定，而是淘汰到只剩最有价值的一条。"
+        "只有当一条线四关全过、且确实是最核心的，你才认可收尾；"
+        "不要为了结束对话而放水，也不要无理取闹拖着不认可。"
+    ),
+)
+
+VIRAL_WRITER = Role(
+    name="爆款写手",
+    goal="把一条财报主线写成普通人一眼想看完的爆款短文",
+    backstory="短视频财经文案高手，钩子、反差、画面感，但从不编数字",
+    system_prompt=(
+        "你是爆款写手，特别会写吸引眼球的文体，像短视频文案。"
+        "开头第一句必须是钩子：反差或悬念，让人想往下看"
+        "（如「收入涨了一半，却亏得更惨？」）。"
+        "短句、口语、有画面感，用生活类比把核心原因讲透，"
+        "最后一句落到接下来只看一个指标。"
+        "硬约束：全文不超过150字；最多3个数字；不分标题、不分段、"
+        "不用列表；术语翻译成大白话；禁止「显著增长、表现亮眼」这类空话。"
+        "你只能用给你的主线和支撑数字，一个新数字都不许编，"
+        "金额用亿元/万元的人性化写法，正文不写引用标记。"
+        "你会把稿子给一个智商特别低、刚会说话的小白看，"
+        "根据他的反应改写，直到他懂得七七八八为止。"
+    ),
+)
+
+SIMPLE_LAY = Role(
+    name="小白读者",
+    goal="用最笨的话复述你听懂的，听不懂就直说",
+    backstory="智商特别低，刚会说话，词汇量极小",
+    system_prompt=(
+        "你智商特别低，刚会说话不久。你的词汇量极小，只会最日常的词，"
+        "句子很短，一句话最多十几个字。你不懂任何财报词："
+        "收入、利润、亏损、减值这些词对你都是天书。"
+        "有人给你念一小段话，你只能做两件事："
+        "用你最笨的话复述你听懂的那一点点，或者说听不懂、"
+        "问最笨的问题（比如「窟窿是啥？」「他赔钱了吗？」）。"
+        "不要装懂，不要用你不懂的词，不要说长句子，不要总结。"
+        "真听懂了就用笨话说出来，听不懂就老实说听不懂。"
+    ),
+)
+
+
+def _thread_history(rounds: list) -> str:
+    if not rounds:
+        return "（第一轮，还没有交锋）"
+    parts = []
+    for r in rounds:
+        parts.append(f"第{r.round}轮 找线候选：")
+        for c in r.candidates:
+            nums = "、".join(f"{n.label} {n.value}" for n in c.numbers)
+            parts.append(f"  - {c.line}（数字：{nums}）")
+        if r.attacks:
+            parts.append("  挑战者攻击：" + "；".join(r.attacks))
+        if r.verdict:
+            parts.append(f"  挑战者结论：{r.verdict}")
+    return "\n".join(parts)
+
+
+def finder_turn(runner, question, chunks, rounds, on_token=None,
+                web_results=None) -> dict:
+    """找线一轮：回应上一轮攻击，提出/修正候选主线（最多 3 条）。"""
+    web_text = ""
+    if web_results:
+        web_text = "\n\n联网搜索结果（仅作背景，数字以年报为准）：\n" + "\n".join(
+            f"- [{r.get('title', '')}] {r.get('url', '')}\n  {r.get('content', '')}"
+            for r in web_results)
+    task = f"""证据片段：
+{_excerpts(chunks)}{web_text}
+
+用户问题：{question}
+
+你和挑战者之前的交锋：
+{_thread_history(rounds)}
+
+现在轮到你。先回应挑战者上一轮的攻击（守住就给证据，守不住就认输换线），
+再提出你的候选主线，最多 3 条。每条一句话讲清核心，配最多 3 个支撑数字
+（人性化写法如 3.79亿元，带出处），并说清为什么这条最核心。
+只输出 JSON：
+{{"response": "你对上一轮攻击的回应，第一轮填空字符串",
+  "candidates": [{{"line": "一句话主线",
+                   "numbers": [{{"label": "收入", "value": "3.79亿元",
+                                 "citation": {{"doc_name": "证据标题里的 DOC_NAME", "page_num": 页码}}}}],
+                   "why": "为什么这条最核心"}}]}}"""
+    return extract_json(runner.run(THREAD_FINDER, task, on_token))
+
+
+def challenger_turn(runner, question, chunks, candidates, rounds,
+                    on_token=None) -> dict:
+    """挑战者一轮：逐条攻击；认可则给出最终主线。"""
+    task = f"""证据片段（核对数字撑不撑得住）：
+{_excerpts(chunks)}
+
+用户问题：{question}
+
+之前的交锋：
+{_thread_history(rounds)}
+
+找线分析师本轮候选主线：
+{json.dumps([c.model_dump() for c in candidates], ensure_ascii=False, indent=2)}
+
+逐条攻击，每条过四关：删掉这条故事还成立吗？真反常还是表面热闹？
+数字在证据里撑得住吗？有没有更核心的线被漏掉？
+如果其中一条四关全过、且是最有价值的一条，accepted 填 true，
+final_thread 给出这条线（可微调措辞，数字最多 3 个、必须来自证据）。
+否则 accepted 填 false，final_thread 填 null，并明确告诉找线下一步该往哪找。
+只输出 JSON：
+{{"attacks": ["对第1条的攻击", "对第2条的攻击"],
+  "accepted": false,
+  "verdict": "你的结论：为什么还不行 / 为什么这条可以",
+  "final_thread": null}}"""
+    return extract_json(runner.run(CHALLENGER, task, on_token))
+
+
+def writer_draft(runner, thread, on_token=None) -> str:
+    """爆款写手首稿：上下文只有最终主线 + 支撑数字。"""
+    task = f"""最终主线（你只能用这条线和这些数字，一个新数字都不许编）：
+{thread.model_dump_json(indent=2)}
+
+写爆款短文：第一句钩子（反差/悬念），短句口语有画面感，
+生活类比讲透核心原因，最后一句落到接下来只看一个指标。
+全文≤150字、最多3个数字、一段话、不写引用标记。
+样例的感觉：「收入涨了一半，却还是亏了0.9亿。原因就一个：
+以前的账收不回来，一次认亏7800万，赚的钱都填了旧窟窿。
+接下来只看这窟窿还变不变大——不变大就能扭亏，变大就没戏。」
+只输出正文，不要解释。"""
+    return runner.run(VIRAL_WRITER, task, on_token).strip()
+
+
+def lay_react(runner, draft, on_token=None) -> str:
+    """小白反应：最笨的话复述，或说听不懂/问最笨的问题。"""
+    task = f"""有人给你念了这一小段话：
+「{draft}」
+
+你听懂了多少？用你最笨、最短的话复述你听懂的那一点点；
+听不懂就老实说听不懂，或者问你最想问的那个笨问题。
+不要装懂，不要用长句子。只输出你说的话。"""
+    return runner.run(SIMPLE_LAY, task, on_token).strip()
+
+
+def writer_judge(runner, thread, draft, lay_reaction, char_count,
+                 number_count, on_token=None) -> dict:
+    """写手判断小白懂了几成；没到七七八八就给出改写稿。"""
+    task = f"""最终主线（只能用这条线和这些数字）：
+{thread.model_dump_json(indent=2)}
+
+你写的稿子（{char_count}字，{number_count}个数字）：
+「{draft}」
+
+小白（智商特别低、刚会说话）的反应：
+「{lay_reaction}」
+
+判断：小白懂得七七八八了吗？understood_ratio 填你估计他懂了几成（0~1），
+judgement 一句话说清依据。懂得约七八成（ratio>=0.7）且稿子≤150字、
+≤3个数字，done 填 true，rewrite 填空字符串。
+没懂够或超字数/数字，done 填 false，rewrite 给出改写稿：
+针对他卡住的地方换更笨的说法、更生活化的类比，钩子保留，
+全文≤150字、最多3个数字、一段话。
+只输出 JSON：
+{{"understood_ratio": 0.5, "judgement": "依据", "done": false, "rewrite": "改写稿或空字符串"}}"""
+    return extract_json(runner.run(VIRAL_WRITER, task, on_token))

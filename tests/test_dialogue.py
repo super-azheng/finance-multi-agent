@@ -1,4 +1,4 @@
-"""对话循环测试：理解→异议→搞清终止 / 最大轮数 / 口述总结 / 故事受众。"""
+"""两组对话循环边界测试：挑战者永不认可 / 小白永不懂 → 最大轮数终止。"""
 import json
 import sys
 from pathlib import Path
@@ -8,14 +8,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from finance_agent.data import Evidence
 from finance_agent.index import PageIndex
 from finance_agent.pipeline import FinanceStoryPipeline
-from finance_agent.roles import STORYTELLER
+from finance_agent.roles import SIMPLE_LAY, VIRAL_WRITER
 from finance_agent.runner import DirectRunner
 
-BRIEF = {"summary": "收入增长仍亏损", "points": [
-    {"category": "key_number", "claim": "收入 3.79 亿元",
-     "value": "379,371,427.41",
-     "citation": {"doc_name": "003032_2025_annual", "page_num": 71}}]}
-STORY = "收入涨到 3.79 亿元，却还亏钱。核心就一条：赚的钱还不够花。接下来只看还亏不亏——不亏了，生意才算站稳。"
+CANDIDATES = {"response": "我坚持。", "candidates": [
+    {"line": "收入涨了却还亏，旧账窟窿在变大",
+     "numbers": [{"label": "收入", "value": "3.79亿元",
+                  "citation": {"doc_name": "003032_2025_annual", "page_num": 71}}],
+     "why": "最反常"}]}
+STORY = "收入涨到 3.79 亿元，却还亏钱？核心就一条：旧账窟窿在变大。接下来只看窟窿还变不变大。"
 
 
 def _index():
@@ -25,65 +26,46 @@ def _index():
         full_page_text="营业总收入 379,371,427.41")])
 
 
-class NeverUnderstandsModel:
-    """非专业永远不懂、专业永远判定没搞清：验证最大轮数终止。"""
-
-    def __init__(self):
-        self.lay_turns = 0
-        self.story_prompt = ""
+class StubbornModel:
+    """挑战者永远不认可、小白永远听不懂：验证两组循环都到上限停。"""
 
     def chat(self, system, user):
-        if "专业财报分析师" in system:
-            if "复述的理解" in user:
-                return json.dumps({
-                    "verdict": "wrong", "objections": ["收入涨不等于赚钱"],
-                    "answers": [{"answer": "像小卖部卖得多但进货更贵。",
-                                 "citations": [{"doc_name": "003032_2025_annual",
-                                                "page_num": 71}]}],
-                    "core_points_covered": False,
-                    "missing_core_points": ["利润和收入的区别"]},
-                    ensure_ascii=False)
-            return json.dumps(BRIEF, ensure_ascii=False)
-        if "财经专栏" in system:
-            self.story_prompt = user
+        if "找线分析师" in system and "你是挑战者" not in system:
+            return json.dumps(CANDIDATES, ensure_ascii=False)
+        if "挑战者" in system:
+            return json.dumps({"attacks": ["还不够核心"], "accepted": False,
+                               "verdict": "再找", "final_thread": None},
+                              ensure_ascii=False)
+        if "爆款写手" in system:
+            if "understood_ratio" in user:
+                return json.dumps({"understood_ratio": 0.2,
+                                   "judgement": "没懂", "done": False,
+                                   "rewrite": STORY}, ensure_ascii=False)
             return STORY
-        if "口述总结" in user:
-            return json.dumps({"summary": "收入涨了但还是亏，我大概懂了。",
-                               "understood_points": ["收入"],
-                               "still_unclear": ["利润"]}, ensure_ascii=False)
-        self.lay_turns += 1
-        return json.dumps({
-            "understanding": "收入涨了就是赚钱了。",
-            "questions": [{"category": "number_relation",
-                           "question": "收入涨了为什么还亏？",
-                           "related_claim": "收入 3.79 亿元"}],
-            "understood_core": False}, ensure_ascii=False)
+        return "听不懂。"
 
 
-def test_dialogue_stops_at_max_rounds_then_summary():
-    model = NeverUnderstandsModel()
+def test_both_loops_stop_at_max_rounds():
     events = []
-    result = FinanceStoryPipeline(_index(), DirectRunner(model)).run(
+    result = FinanceStoryPipeline(_index(), DirectRunner(StubbornModel())).run(
         "为什么亏损", on_event=events.append)
-    assert len(result.dialogue) == 5  # 最大轮数
-    assert result.dialogue_stop_reason == "max_rounds"
-    assert all(d.verdict == "wrong" and d.objections for d in result.dialogue)
-    assert result.lay_summary is not None
-    assert result.lay_summary.still_unclear == ["利润"]
-    # 故事以口述总结为素材
-    assert "口述总结" in model.story_prompt
-    assert "收入涨了但还是亏，我大概懂了" in model.story_prompt
-    # 事件含每轮对话与总结，usage 多轮累加
-    rounds = [e["round"] for e in events
-              if e["type"] == "stage_done" and e["stage"] == "dialogue_lay"]
-    assert rounds == [1, 2, 3, 4, 5]
-    assert any(e["stage"] == "lay_summary" for e in events)
-    assert result.verification.passed
-    assert result.story.missing_sections() == []
+    assert len(result.thread_rounds) == 5
+    assert result.thread_stop_reason == "max_rounds"
+    assert result.final_thread is not None  # 兜底用最后一轮候选
+    assert len(result.writer_rounds) == 5
+    assert result.writer_stop_reason == "max_rounds"
+    assert result.story.markdown == STORY
+    finder_rounds = [e["round"] for e in events
+                     if e["type"] == "stage_done" and e["stage"] == "thread_finder"]
+    assert finder_rounds == [1, 2, 3, 4, 5]
+    lay_rounds = [e["round"] for e in events
+                  if e["type"] == "stage_done" and e["stage"] == "lay"]
+    assert lay_rounds == [1, 2, 3, 4, 5]
 
 
-def test_storyteller_one_thread_short():
-    assert "一条最核心的主线" in STORYTELLER.system_prompt
-    assert "150字" in STORYTELLER.system_prompt
-    assert "最多3个数字" in STORYTELLER.system_prompt
-    assert "不分标题" in STORYTELLER.system_prompt
+def test_writer_and_lay_personas():
+    assert "钩子" in VIRAL_WRITER.system_prompt
+    assert "150字" in VIRAL_WRITER.system_prompt
+    assert "最多3个数字" in VIRAL_WRITER.system_prompt
+    assert "刚会说话" in SIMPLE_LAY.system_prompt
+    assert "智商特别低" in SIMPLE_LAY.system_prompt
