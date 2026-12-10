@@ -7,6 +7,10 @@
 - POST /uploads {filename, pdf_base64} -> {code, name, year, uploaded}
   手动上传年报 PDF：校验大小/格式/可解析文本后入库到数据目录，
   之后出现在 GET /companies 列表里，可直接选它建任务。
+- GET /tasks/current -> {current_task: {task_id, code, company, year,
+  question, started_at, status} | null}
+  当前正在跑的任务（串行化同时至多一个）；无任务时 current_task 为 null。
+  前端提交时连接被重置/刷新页面后，靠它接回正在跑的任务继续轮询事件。
 - GET /tasks/{id}/events?after=N -> {status, events:[{seq,ts,type,stage,...}], partial}
   事件 type: task_start/stage_start/token/stage_done/task_done/task_error。
   失败时 task_error 与响应 partial 带已完成轮次/阶段，partial_events 带
@@ -236,6 +240,43 @@ def _evict_finished_tasks() -> None:
             del _tasks[tid]
 
 
+def _company_name(code: str) -> str:
+    return next((c["name"] for c in list_companies()
+                 if c["code"] == code), code)
+
+
+def _task_meta(task_id: str, body: dict) -> dict:
+    """任务元信息（建任务时即存）：当前任务查询/409 接回靠它，
+    不等 task_start 事件。只存展示字段，绝不存 api_key 等配置。"""
+    code = str(body.get("code", "")).strip()
+    try:
+        year = int(body.get("year", 2025))
+    except (TypeError, ValueError):
+        year = body.get("year")
+    return {
+        "task_id": task_id,
+        "code": code,
+        "company": _company_name(code) if code else "",
+        "year": year,
+        "question": str(body.get("question", "")).strip() or DEFAULT_QUESTION,
+        "started_at": time.time(),
+        "status": "running",
+    }
+
+
+def _current_task_info() -> dict | None:
+    """当前 running 任务的元信息副本；无任务返回 None。"""
+    with _lock:
+        task_id = _running_task_id
+        task = _tasks.get(task_id) if task_id else None
+        if not task_id or not task or task.get("status") != "running":
+            return None
+        meta = dict(task.get("meta") or {})
+    meta.setdefault("task_id", task_id)
+    meta["status"] = "running"
+    return meta
+
+
 def _finish_task(task_id: str) -> None:
     """任务收尾：释放串行锁、压缩事件、淘汰旧任务、回收内存。"""
     global _running_task_id
@@ -339,6 +380,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(401, {"error": "unauthorized"})
         if url.path == "/companies":
             return self._send(200, {"companies": list_companies()})
+        if url.path == "/tasks/current":
+            return self._send(200, {"current_task": _current_task_info()})
         if url.path.startswith("/tasks/") and url.path.endswith("/events"):
             task_id = url.path.split("/")[2]
             task = _tasks.get(task_id)
@@ -351,6 +394,20 @@ class Handler(BaseHTTPRequestHandler):
                                     "events": events,
                                     "partial": task.get("partial")})
         return self._send(404, {"error": "not found"})
+
+    def _send_busy(self) -> None:
+        """409 带上正在跑的任务，前端可直接接回轮询，不必干等。"""
+        current = _current_task_info()
+        info = current or {}
+        return self._send(409, {
+            "error": "已有分析任务在跑，等它完成后再开始"
+                     "（同时只跑一个，避免把服务器内存撑爆）",
+            "current_task": current,
+            "task_id": info.get("task_id"),
+            "code": info.get("code"),
+            "company": info.get("company"),
+            "year": info.get("year"),
+        })
 
     def do_POST(self):
         url = urlparse(self.path)
@@ -378,15 +435,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(exc)})
             return self._send(201, info)
         global _running_task_id
+        task_id = uuid.uuid4().hex[:16]
+        meta = _task_meta(task_id, body)  # 扫公司目录，不持锁
         with _lock:
             if _running_task_id is not None:
-                return self._send(409, {
-                    "error": "已有分析任务在跑，等它完成后再开始"
-                             "（同时只跑一个，避免把服务器内存撑爆）"})
-            task_id = uuid.uuid4().hex[:16]
-            _running_task_id = task_id
-            _tasks[task_id] = {"status": "running", "events": [],
-                               "next_seq": 0}
+                task_id = None
+            else:
+                _running_task_id = task_id
+                _tasks[task_id] = {"status": "running", "events": [],
+                                   "next_seq": 0, "meta": meta}
+        if task_id is None:
+            return self._send_busy()
         threading.Thread(target=_run_task, args=(task_id, body),
                          daemon=True).start()
         return self._send(202, {"task_id": task_id})
