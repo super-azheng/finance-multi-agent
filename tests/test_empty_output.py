@@ -57,7 +57,7 @@ def test_empty_output_retries_with_brevity_and_json_mode():
     assert data["candidates"][0]["line"] == "收入涨了却还亏"
     assert runner.calls == 2
     assert runner.json_modes == [True, True]
-    assert "什么都没输出" in runner.prompts[1]
+    assert "没有给出 JSON" in runner.prompts[1]
     assert "内容从简" in runner.prompts[1]
     assert "第一个字符必须是 {" in runner.prompts[0]
 
@@ -123,10 +123,11 @@ def test_chat_json_mode_rejected_falls_back(monkeypatch):
     model = OpenAICompatibleModel(api_key="x", model="m",
                                   base_url="https://example.com/v1")
     assert model.chat("s", "只输出 JSON", json_mode=True) == '{"a": 1}'
-    assert len(calls) == 2 and "response_format" not in calls[1]
+    # 逐级降级：先剥 thinking，再剥 response_format
+    assert len(calls) == 3 and "response_format" not in calls[2]
     # 记住端点不支持，下次不再试
     model.chat("s", "只输出 JSON", json_mode=True)
-    assert "response_format" not in calls[2]
+    assert "response_format" not in calls[3]
 
 
 def test_direct_runner_passes_json_mode():

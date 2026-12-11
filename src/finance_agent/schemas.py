@@ -199,25 +199,53 @@ def _balanced_object(text: str, start: int) -> str | None:
 
 
 def _json_candidates(text: str) -> list[str]:
-    """按可信度列出候选 JSON 串：代码块 → 首个配平对象 → 首尾大括号段。"""
+    """按可信度列出候选 JSON 串。
+
+    - 代码块优先（最后一个代码块最可信：推理独白后常把最终 JSON
+      放进代码块）。
+    - 文本以 { 开头：首个配平对象优先（保持既有语义）。
+    - 散文/推理独白开头：最后一个配平对象优先，其次最大的配平
+      对象，再其余配平对象（倒序）、截断的尾段。旧版只看前 5 个
+      {，长推理里引用/示例的大括号会把真正的最终 JSON 挤出候选
+      （2026-12-11 茅台找线失败形态之一）。
+    扫描上限：{ 位置最多取首尾各 250 个，防超长文本平方级扫描。
+    """
     out: list[str] = []
+    fences = []
     for fence in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.S):
         body = fence.group(1).strip()
         if "{" in body:
-            out.append(body[body.find("{"):])
-    starts = [m.start() for m in re.finditer(r"\{", text)][:5]
+            fences.append(body[body.find("{"):])
+    out += list(reversed(fences))
+    starts = [m.start() for m in re.finditer(r"\{", text)]
+    if len(starts) > 500:
+        starts = starts[:250] + starts[-250:]
     if starts:
-        first_balanced = _balanced_object(text, starts[0])
-        later_balanced = [b for s in starts[1:]
-                          if (b := _balanced_object(text, s))]
-        if first_balanced:
-            # 首个 { 能配平：先它，再后面的完整对象（散文里的大括号
-            # 冒充时靠后面那个），最后整段
-            out += [first_balanced, *later_balanced, text[starts[0]:]]
+        balanced = [(s, b) for s in starts
+                    if (b := _balanced_object(text, s))]
+        prose_first = not text.lstrip().startswith("{")
+        if not prose_first:
+            first_balanced = _balanced_object(text, starts[0])
+            later_balanced = [b for _, b in balanced[1:]] \
+                if first_balanced else [b for _, b in balanced]
+            if first_balanced:
+                out += [first_balanced, *later_balanced, text[starts[0]:]]
+            else:
+                out += [text[starts[0]:], *later_balanced]
         else:
-            # 首个 { 没配平（截断）：整段修复优先于内层小对象，
-            # 否则会丢掉外层结构只剩内层
-            out += [text[starts[0]:], *later_balanced]
+            if balanced:
+                # 只留顶层对象（不被其他配平对象包含的）：最终 JSON
+                # 的内层候选对象起点更晚，不能误捞内层丢外层结构
+                spans = [(s, s + len(b), b) for s, b in balanced]
+                top = [b for s, e, b in spans
+                       if not any(s2 <= s and e <= e2 and (s2, e2) != (s, e)
+                                  for s2, e2, _ in spans)]
+                largest = max(top, key=len)
+                out += [top[-1], largest, *reversed(top)]
+            # 尾部截断对象（最后一个 { 没配平）也给修复机会
+            if not balanced or balanced[-1][0] != starts[-1]:
+                out.append(text[starts[-1]:])
+            out.append(text[starts[0]:])
     # 去重保序
     seen: set[str] = set()
     return [c for c in out if not (c in seen or seen.add(c))]

@@ -493,14 +493,21 @@ def run_json(runner, role, task, on_token=None,
                   f"raw_head={(raw or '')[:200]!r}",
                   file=sys.stderr, flush=True)
             empty = not (raw or "").strip()
+            # 推理独白形态：content 为空时 llm 层把 reasoning 兜底
+            # 返回，看似非空实则没给 JSON（2026-12-11 茅台找线：
+            # 英文独白 17k 字符）。与空输出同等对待：从简、直出。
+            thinking_overflow = empty or "{" not in (raw or "") \
+                or not (raw or "").lstrip().startswith("{")
             prompt = (
                 f"{task}\n\n【重要】你上一次的输出不合格，"
                 f"解析错误/不合格原因：{exc}\n上一次输出（节选）：\n"
                 f"{(raw or '')[:1500]}\n"
-                + ("上一次你什么都没输出。这次不要长篇思考，"
+                + ("上一次你没有给出 JSON（只有思考过程或为空）。"
+                   "这次不要长篇思考，不要输出任何思考过程，"
                    "直接输出 JSON，内容从简：每字段一两句、"
                    "候选最多 2 条、每条数字最多 4 个，先把 JSON "
-                   "完整输出出来比挖得深更重要。\n" if empty else "")
+                   "完整输出出来比挖得深更重要。\n"
+                   if thinking_overflow else "")
                 + "请重新完成上面的任务，只输出一个合法的 JSON 对象，"
                 "第一个字符必须是 {，最后一个字符必须是 }："
                 "不要代码块、不要任何解释文字；结构符号只用英文 "
