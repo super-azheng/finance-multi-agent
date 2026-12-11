@@ -61,7 +61,7 @@ def verify_story(
         checked.append(str(num))
         if not any(_close(num, e) for e in evidence):
             mismatches.append(f"数字 {num:g} 在证据中找不到出处")
-    # 形式硬约束：一条主线挖深讲透、约300-400字、无标题无列表（引用不计字数）
+    # 形式硬约束：一条主线挖深讲透、约800-1000字、无标题无列表（引用不计字数）
     text = _CITATION_SPAN_RE.sub("", story.markdown).strip()
     if len(text) < STORY_MIN_CHARS:
         mismatches.append(f"全文 {len(text)} 字，少于 {STORY_MIN_CHARS} 字下限，内容不够，把主线因果链讲透")

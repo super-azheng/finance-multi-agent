@@ -74,11 +74,11 @@ class LaySummary(BaseModel):
     still_unclear: list[str] = []
 
 
-# 最终回复硬约束（az 定）：一条核心主线挖深讲透，约 300-400 字。
+# 最终回复硬约束（az 定）：一条核心主线挖深讲透，约 800-1000 字。
 # 下限防写手又写得太短内容不够，上限防啰嗦。
-STORY_MIN_CHARS = 250
-STORY_MAX_CHARS = 400
-STORY_MAX_NUMBERS = 6
+STORY_MIN_CHARS = 800
+STORY_MAX_CHARS = 1000
+STORY_MAX_NUMBERS = 10
 
 
 class Story(BaseModel):
@@ -118,7 +118,7 @@ class CandidateThread(BaseModel):
     """一条候选主线：不只一句话结论，要挖深到完整因果链。
 
     line 是主线本身；cause 是为什么会这样（因果链）；numbers 是
-    证据链（最多 6 个互相支撑的数字/事实）；implication 是对公司
+    证据链（最多 10 个互相支撑的数字/事实）；implication 是对公司
     意味着什么；watch_signal 是接下来看什么信号。旧数据只有
     line/numbers/why 也能读（新字段默认空）。
     """

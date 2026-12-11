@@ -65,8 +65,8 @@ def test_both_loops_stop_at_max_rounds():
 
 def test_writer_and_lay_personas():
     assert "钩子" in VIRAL_WRITER.system_prompt
-    assert "300-400字" in VIRAL_WRITER.system_prompt
-    assert "最多6个数字" in VIRAL_WRITER.system_prompt
+    assert "800-1000字" in VIRAL_WRITER.system_prompt
+    assert "最多10个数字" in VIRAL_WRITER.system_prompt
     assert "因果链" in VIRAL_WRITER.system_prompt
     # 小白理解能力保持不变
     assert "刚会说话" in SIMPLE_LAY.system_prompt
