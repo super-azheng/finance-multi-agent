@@ -14,11 +14,14 @@ from typing import Protocol
 # 内存护栏（2026-12-10 OOM 教训：云主机仅 1.9GB）：单次模型输出
 # 必须有硬上限。正常角色输出（JSON 主线/400 字短文）远小于此；
 # 模型一旦复读/失控生成，无上限流式累积会把进程撑到 GB 级被 OOM kill。
-# 8000 而非 4000：推理型模型（deepseek-flash 等）思考 token 也计入
-# max_tokens，4000 会被推理吃光、content 为空（2026-12-10 找线
-# 三次输出为空、报「找不到 JSON:」即此形态）。字符上限仍兜底内存。
-MAX_TOKENS = 8000
-MAX_OUTPUT_CHARS = 60_000
+# 32000（2026-12-11 用户要求调大并开思考）：推理型模型
+# （deepseek-flash 等）思考 token 计入 max_tokens，8000 会被
+# 推理独白吃光、content 为空（2026-12-10/11 两次找线失败）。
+# 32000 给思考+正文留足预算。字符上限同步放宽：32000 token
+# 英文约 12.8 万字符、中文约 3-5 万字符，160k 不截断合法输出，
+# 单次文本仍 <1MB；事件数/任务串行/容器上限等护栏不变。
+MAX_TOKENS = 32_000
+MAX_OUTPUT_CHARS = 160_000
 
 
 class ChatModel(Protocol):
@@ -44,7 +47,6 @@ class OpenAICompatibleModel:
         self.last_finish_reason: str | None = None
         self.last_reasoning_chars = 0
         self._json_mode_ok = True  # 端点拒绝 response_format 后记住，不再试
-        self._thinking_ok = True  # 端点拒绝 thinking 参数后记住，不再试
         if not self.api_key:
             raise RuntimeError("缺少环境变量 LLM_API_KEY")
         if not self.model:
@@ -65,31 +67,19 @@ class OpenAICompatibleModel:
             # 强制合法 JSON 对象输出（DeepSeek/OpenAI 均支持）；
             # prompt 里已有「只输出 JSON」字样，满足其前置要求
             payload["response_format"] = {"type": "json_object"}
-        if json_mode and self._thinking_ok:
-            # JSON 角色关思考：deepseek-flash 默认 thinking=high，
-            # 推理 token 计入 max_tokens，找线/挑战者证据量大时
-            # 推理独白能吃光 8000 上限、content 为空、finish=length
-            # （2026-12-10/11 两次找线失败均为此形态，json mode
-            # 本身未被端点拒绝）。DeepSeek 官方参数：
-            # thinking.type=disabled / reasoning_effort=none。
-            payload["thinking"] = {"type": "disabled"}
-            payload["reasoning_effort"] = "none"
+        # JSON 角色保持模型默认思考（2026-12-11 用户要求开思考）：
+        # 不带 thinking/reasoning_effort 参数，靠 max_tokens=32000
+        # 给思考+正文留足预算；extract_json 容错捞最终 JSON。
         if stream:
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
         return payload
 
     def _downgrade(self, json_mode: bool) -> bool:
-        """400/422 时逐级剥掉可选参数重试：先 thinking（非 OpenAI
-        标准参数，最可能被其他兼容端点拒），再 response_format。
+        """400/422 时剥掉 response_format 重试（个别兼容端点不支持）。
         返回是否还有可剥参数（True=应重试）。剥掉的记住不再试。"""
         if not json_mode:
             return False
-        if self._thinking_ok:
-            self._thinking_ok = False
-            print("[llm] endpoint rejected request, retry without "
-                  "thinking params", file=sys.stderr, flush=True)
-            return True
         if self._json_mode_ok:
             self._json_mode_ok = False
             print("[llm] endpoint rejected request, retry without "

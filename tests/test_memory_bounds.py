@@ -69,12 +69,12 @@ def test_finish_releases_running_lock():
 
 def test_extract_json_rejects_oversize():
     with pytest.raises(ValueError, match="异常过长"):
-        extract_json('{"a": "' + "x" * 130_000 + '"}')
+        extract_json('{"a": "' + "x" * 210_000 + '"}')
 
 
 def test_llm_output_caps_defined():
-    assert 0 < MAX_TOKENS <= 8000
-    assert 0 < MAX_OUTPUT_CHARS <= 100_000
+    assert MAX_TOKENS == 32_000
+    assert 0 < MAX_OUTPUT_CHARS <= 200_000
     model = OpenAICompatibleModel(api_key="k", model="m",
                                   base_url="https://example.com/v1")
     assert model.model == "m"

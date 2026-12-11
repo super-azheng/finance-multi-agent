@@ -103,7 +103,7 @@ def test_chat_json_mode_payload_and_reasoning_fallback(monkeypatch):
                                   base_url="https://example.com/v1")
     out = model.chat("s", "只输出 JSON", json_mode=True)
     assert seen["response_format"] == {"type": "json_object"}
-    assert seen["max_tokens"] == llm_mod.MAX_TOKENS == 8000
+    assert seen["max_tokens"] == llm_mod.MAX_TOKENS == 32_000
     assert out == '{"candidates": []}'  # 推理文本兜底
     assert model.last_finish_reason == "length"
 
@@ -123,11 +123,12 @@ def test_chat_json_mode_rejected_falls_back(monkeypatch):
     model = OpenAICompatibleModel(api_key="x", model="m",
                                   base_url="https://example.com/v1")
     assert model.chat("s", "只输出 JSON", json_mode=True) == '{"a": 1}'
-    # 逐级降级：先剥 thinking，再剥 response_format
-    assert len(calls) == 3 and "response_format" not in calls[2]
+    # 降级：剥 response_format 重试
+    assert len(calls) == 2 and "response_format" not in calls[1]
+    assert "thinking" not in calls[0] and "reasoning_effort" not in calls[0]
     # 记住端点不支持，下次不再试
     model.chat("s", "只输出 JSON", json_mode=True)
-    assert "response_format" not in calls[3]
+    assert "response_format" not in calls[2]
 
 
 def test_direct_runner_passes_json_mode():

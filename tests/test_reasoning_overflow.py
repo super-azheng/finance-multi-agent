@@ -3,10 +3,10 @@
 日志形态：model=deepseek-flash，content 为空、finish_reason=length、
 reasoning_chars 13200/13365/17748、output_tokens=8000（上限）。
 json mode 未被端点拒绝；根因是默认 thinking=high 的推理 token
-计入 max_tokens。修复：JSON 角色 payload 关思考
-（thinking.type=disabled + reasoning_effort=none，端点拒绝时逐级
-降级）；extract_json 从长推理里捞最后一个完整 JSON；重试提示
-识别推理独白形态。
+计入 max_tokens。修复（2026-12-11 用户定版）：max_tokens 调到
+32000 并保持默认思考（payload 不带 thinking/reasoning_effort），
+extract_json 从长推理里捞最后一个完整 JSON；重试提示识别推理
+独白形态。
 """
 import json
 import sys
@@ -60,7 +60,7 @@ def test_extract_first_object_semantics_kept():
     assert extract_json('{"a": 1} {"b": 2}') == {"a": 1}
 
 
-# ---- llm payload：JSON 角色关思考 + 逐级降级 ----
+# ---- llm payload：JSON 角色开思考（不带关思考参数）+ 降级 ----
 
 class _Resp:
     def __init__(self, status, payload):
@@ -80,7 +80,7 @@ def _ok(content='{"a": 1}'):
                                     "message": {"content": content}}]})
 
 
-def test_json_mode_disables_thinking(monkeypatch):
+def test_json_mode_keeps_thinking_on(monkeypatch):
     seen = {}
 
     def fake_post(url, headers=None, json=None, timeout=None):
@@ -93,21 +93,19 @@ def test_json_mode_disables_thinking(monkeypatch):
                                   base_url="https://api.deepseek.com")
     model.chat("s", "只输出 JSON", json_mode=True)
     assert seen["response_format"] == {"type": "json_object"}
-    assert seen["thinking"] == {"type": "disabled"}
-    assert seen["reasoning_effort"] == "none"
+    assert seen["max_tokens"] == 32_000
+    assert "thinking" not in seen and "reasoning_effort" not in seen
     # 非 JSON 角色不带这些参数（写手/小白保持原行为）
     seen.clear()
     model.chat("s", "写一段话")
     assert "thinking" not in seen and "response_format" not in seen
 
 
-def test_thinking_rejected_downgrades_stepwise(monkeypatch):
+def test_response_format_rejected_downgrades(monkeypatch):
     calls = []
 
     def fake_post(url, headers=None, json=None, timeout=None):
         calls.append(dict(json))
-        if "thinking" in json:
-            return _Resp(400, {"error": "thinking unsupported"})
         if "response_format" in json:
             return _Resp(400, {"error": "response_format unsupported"})
         return _ok()
@@ -117,14 +115,14 @@ def test_thinking_rejected_downgrades_stepwise(monkeypatch):
     model = OpenAICompatibleModel(api_key="k", model="m",
                                   base_url="https://example.com/v1")
     assert model.chat("s", "只输出 JSON", json_mode=True) == '{"a": 1}'
-    assert len(calls) == 3
-    assert "thinking" in calls[0] and "response_format" in calls[0]
-    assert "thinking" not in calls[1] and "response_format" in calls[1]
-    assert "response_format" not in calls[2]
+    assert len(calls) == 2
+    assert "response_format" in calls[0]
+    assert "thinking" not in calls[0] and "reasoning_effort" not in calls[0]
+    assert "response_format" not in calls[1]
     # 记住降级，下次直接裸请求
     model.chat("s", "只输出 JSON", json_mode=True)
-    assert "thinking" not in calls[3]
-    assert "response_format" not in calls[3]
+    assert "response_format" not in calls[2]
+    assert "thinking" not in calls[2]
 
 
 # ---- run_json 重试：推理独白形态触发从简提示 ----
