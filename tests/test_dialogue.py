@@ -49,18 +49,18 @@ def test_both_loops_stop_at_max_rounds():
     events = []
     result = FinanceStoryPipeline(_index(), DirectRunner(StubbornModel())).run(
         "为什么亏损", on_event=events.append)
-    assert len(result.thread_rounds) == 5
+    assert len(result.thread_rounds) == 2
     assert result.thread_stop_reason == "max_rounds"
     assert result.final_thread is not None  # 兜底用最后一轮候选
-    assert len(result.writer_rounds) == 5
+    assert len(result.writer_rounds) == 2
     assert result.writer_stop_reason == "max_rounds"
     assert result.story.markdown == STORY
     finder_rounds = [e["round"] for e in events
                      if e["type"] == "stage_done" and e["stage"] == "thread_finder"]
-    assert finder_rounds == [1, 2, 3, 4, 5]
+    assert finder_rounds == [1, 2]
     lay_rounds = [e["round"] for e in events
                   if e["type"] == "stage_done" and e["stage"] == "lay"]
-    assert lay_rounds == [1, 2, 3, 4, 5]
+    assert lay_rounds == [1, 2]
 
 
 def test_writer_and_lay_personas():

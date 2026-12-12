@@ -4,12 +4,12 @@
    挑战者逐条攻击（删掉还成立吗/真反常还是表面热闹/数字撑得住吗/
    有没有更核心的线被漏掉/挖得够不够深：因果链完整吗、证据链够吗），
    找线回应/修正/换线，把单一主线挖深；挑战者认可只剩
-   最有价值的一条为止，最多 5 轮。
+   最有价值的一条为止，最多 2 轮。
 2. 爆款写手 agent ↔ 小白 agent 交流：写手只拿到最终主线+支撑数字
    （上下文无其他数字，防编造），写爆款文体（钩子开头、短句口语、
    约800-1000字、最多10个数字）；小白智商特别低、刚会说话，
    只能最笨的话复述或说听不懂。
-   写手根据反应改写，直到写手判断小白懂得七七八八为止，最多 5 轮。
+   写手根据反应改写，直到写手判断小白懂得七七八八为止，最多 2 轮。
 
 不要核查 agent（az 明确去掉）：数字准确性靠写手上下文只有主线数字，
 外加确定性的形式检查（字数/数字个数）不让写手提前收尾。
@@ -63,8 +63,8 @@ class FinanceStoryPipeline:
         runner: RoleRunner,
         profile: UserProfile | None = None,
         top_k: int = 8,
-        max_thread_rounds: int = 5,
-        max_writer_rounds: int = 5,
+        max_thread_rounds: int = 2,
+        max_writer_rounds: int = 2,
         searcher=None,
         **_legacy_kwargs,  # 旧参数（max_dialogue_rounds 等）兼容忽略
     ) -> None:
